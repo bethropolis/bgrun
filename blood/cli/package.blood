@@ -8,5 +8,7 @@ Package {
         Dep { name: "bgrun.tui", caps: [.Env], allow_ffi: true }
         Dep { name: "jsonrpc", source: .Blood }
         Dep { name: "regex", source: .Blood }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
     ]
+    ffi: Ffi {}
 }

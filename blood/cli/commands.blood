@@ -63,10 +63,20 @@ pub fn print_topic_help(topic: Option<str>) -> () needs { std.sys.Stdio } fails 
 /// TODO(bgrun.tui): replace the message below with `bgrun.tui.run()` once
 /// `bgrun.tui` exports its entry point. The daemon is already ensured, which
 /// is the part of the contract the CLI owns.
-pub fn run_tui_cmd() -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError } {
+pub fn run_tui_cmd() -> u8 needs {
+    std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio,
+    std.sys.Net, std.sys.Poll, std.tasks.Tasks,
+    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    std.os.Libc, std.os.ExitCleanup,
+} fails { bgrun.cli.CliError, std.sys.IoError } {
     let socket: str = bgrun.cli.socket_path()
     bgrun.cli.ensure_daemon_running(socket)?
-    bgrun.cli.out_line("bgrun: the TUI is not available in this build; use the CLI subcommands.")?
+    bgrun.tui.run(bgrun.tui.RunOptions {
+        socket: .Some(socket),
+        workspace: .None,
+        theme: .None,
+        settings_path: .None,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -617,19 +627,19 @@ pub fn run_group_cmd(names: Vec<str>, json: bool) -> () needs { std.sys.Env, std
 // ---------------------------------------------------------------------------
 
 /// Runs the parsed command.
-pub fn dispatch(move args: bgrun.cli.Cli) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Poll } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+pub fn dispatch(move args: bgrun.cli.Cli) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Poll, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
     let root_json: bool = args.globals.json
     let root_interactive: bool = args.globals.interactive
     match args.command {
         .Default => {
             if root_interactive {
-                bgrun.cli.run_tui_cmd()?
+                return bgrun.cli.run_tui_cmd()?
             } else {
                 bgrun.cli.print_help()?
             }
         },
         .Run { globals, options } => bgrun.cli.run_cmd(move options, (globals.json || root_json))?,
-        .Tui { .. } => bgrun.cli.run_tui_cmd()?,
+        .Tui { .. } => return bgrun.cli.run_tui_cmd()?,
         .List { globals, workspace } => bgrun.cli.list_cmd(workspace, (globals.json || root_json))?,
         .Status { globals, id, name } => {
             let target: str = bgrun.cli.require_id(id, name, "status")?
