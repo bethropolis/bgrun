@@ -1,0 +1,201 @@
+namespace bgrun.cli
+
+// ---------------------------------------------------------------------------
+// Log and stream commands
+// ---------------------------------------------------------------------------
+
+/// `bgrun tail`, including `--follow` streaming.
+pub fn tail_cmd(id: str, lines: u64, digest: bool, level: Option<str>, stream: Option<str>, strip_ansi: bool, follow: bool, filter_regex: Option<str>, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let socket: str = bgrun.cli.socket_path()
+    bgrun.cli.ensure_daemon_running(socket)?
+    let client: DaemonClient = bgrun.cli.connect(socket)?
+    let args: bgrun.proto.TailArgs = bgrun.proto.TailArgs {
+        id: id.clone(),
+        lines,
+        digest,
+        level: level.clone(),
+        strip_ansi,
+        stream: stream.clone(),
+        cursor: Option.None,
+        follow,
+        filter_regex: filter_regex.clone(),
+    }
+    let data: std.json.Value = bgrun.cli.rpc(mut client, bgrun.proto.Command.Tail(args))?
+    if json {
+        bgrun.cli.out_line(data.encode())?
+    } else if digest {
+        let summary: std.json.Value = match data.get_view("digest") {
+            .Some(member) => member.to_owned(),
+            .None => data.clone(),
+        }
+        let total: u64 = bgrun.cli.json_u64(summary, "total_lines", 0)
+        let errors: u64 = bgrun.cli.json_u64(summary, "errors", 0)
+        let warnings: u64 = bgrun.cli.json_u64(summary, "warnings", 0)
+        bgrun.cli.out_line("Lines: ${total}  Errors: ${errors}  Warnings: ${warnings}")?
+        match bgrun.cli.json_str(summary, "last_error") {
+            .Some(message) => bgrun.cli.out_line("Last error (line ${bgrun.cli.json_u64(summary, "last_error_line", 0)}): ${message}")?,
+            .None => (),
+        }
+        bgrun.cli.print_log_lines(data)?
+    } else {
+        bgrun.cli.print_log_lines(data)?
+    }
+    if follow {
+        bgrun.cli.tail_follow(socket, id, level, filter_regex, json)?
+    }
+    bgrun.cli.shutdown(mut client)
+}
+
+/// Streams live log lines after the initial tail.
+pub fn tail_follow(socket: str, id: str, level: Option<str>, filter_regex: Option<str>, json: bool) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let client: DaemonClient = bgrun.cli.connect(socket)?
+    let command: bgrun.proto.Command = bgrun.proto.Command.StreamLogs {
+        id: id.clone(),
+        cursor: Option.None,
+        level: level.clone(),
+        filter_regex: filter_regex.clone(),
+    }
+    let request_id: str = bgrun.cli.send_request(client, command)?
+    let control_line: str = match bgrun.cli.recv_line(mut client)? {
+        .Some(text) => text,
+        .None => fail bgrun.cli.CliError { message: "tail --follow: daemon closed the connection" },
+    }
+    let control: bgrun.proto.Response<std.json.Value> = bgrun.proto.decode_response(control_line)?
+    if !control.ok {
+        let message: str = control.error ?? "stream failed"
+        fail bgrun.cli.CliError { message: "tail --follow: ${message}" }
+    }
+    let _ = request_id
+    loop {
+        match bgrun.cli.recv_line(mut client)? {
+            .Some(line) => {
+                let trimmed: str = std.text.trim(line)
+                if trimmed.is_empty() {
+                    continue
+                }
+                if json {
+                    bgrun.cli.out_line(trimmed)?
+                } else {
+                    let parsed: Option<std.json.Value> = try {
+                        .Some(std.json.Value.parse(trimmed)?)
+                    } catch {
+                        std.json.Bad { .. } => Option.None,
+                    }
+                    match parsed {
+                        .Some(value) => bgrun.cli.print_log_line(value)?,
+                        .None => (),
+                    }
+                }
+            }
+            .None => break,
+        }
+    }
+    bgrun.cli.shutdown(mut client)
+}
+
+/// `bgrun diff`.
+pub fn diff_cmd(id: str, lines: Option<u64>, stream: Option<str>, strip_ansi: bool, filter_regex: Option<str>, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let command: bgrun.proto.Command = bgrun.proto.Command.Diff {
+        id: id.clone(),
+        lines,
+        strip_ansi,
+        stream: stream.clone(),
+        filter_regex: filter_regex.clone(),
+    }
+    let data: std.json.Value = bgrun.cli.rpc_once(command)?
+    if json {
+        bgrun.cli.out_line(data.encode())?
+    } else {
+        bgrun.cli.print_log_lines(data)?
+        let count: u64 = match data.get_view("lines") {
+            .Some(member) => match member.to_owned() {
+                .List { items } => std.buf.len(items),
+                _ => 0u64,
+            },
+            .None => 0u64,
+        }
+        if count == 0u64 {
+            bgrun.cli.out_line("No new lines.")?
+        }
+    }
+}
+
+/// `bgrun export`.
+pub fn export_cmd(id: str, file: Option<str>, lines: Option<u64>, level: Option<str>, stream: Option<str>, strip_ansi: bool, filter_regex: Option<str>, since: Option<str>, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let since_ms: Option<u64> = match since {
+        .Some(text) => .Some(bgrun.cli.parse_duration_arg(text)?),
+        .None => Option.None,
+    }
+    let default_name: str = "bgrun-${bgrun.cli.short_id(id)}.log"
+    let dest: str = file ?? default_name
+    let path: str = if std.text.starts_with(dest, "/") {
+        dest
+    } else {
+        std.path.join(bgrun.cli.cwd(), dest)
+    }
+    let command: bgrun.proto.Command = bgrun.proto.Command.Export {
+        id: id.clone(),
+        path: path.clone(),
+        lines,
+        level: level.clone(),
+        stream: stream.clone(),
+        strip_ansi,
+        filter_regex: filter_regex.clone(),
+        since_ms,
+    }
+    let data: std.json.Value = bgrun.cli.rpc_once(command)?
+    if json {
+        bgrun.cli.out_line(data.encode())?
+    } else {
+        let count: u64 = bgrun.cli.json_u64(data, "lines", 0)
+        let at: str = bgrun.cli.json_str(data, "path") ?? path
+        bgrun.cli.out_line("Exported ${count} lines to ${at}")?
+    }
+}
+
+/// `bgrun screen`.
+pub fn screen_cmd(id: str, lines: u64, strip_ansi: bool, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let data: std.json.Value = bgrun.cli.rpc_once(bgrun.proto.Command.Screen { id: id.clone(), lines, strip_ansi })?
+    if json {
+        bgrun.cli.out_line(data.encode())?
+        return
+    }
+    match data {
+        .List { items } => {
+            for i in 0..std.buf.len(items) {
+                match items.get(i) {
+                    .Str { value } => bgrun.cli.out_line(value)?,
+                    _ => (),
+                }
+            }
+            if std.buf.len(items) == 0u64 {
+                bgrun.cli.out_line("(no output in screen buffer)")?
+            }
+        }
+        _ => bgrun.cli.out_line("(no output in screen buffer)")?,
+    }
+}
+
+/// `bgrun expect`.
+pub fn expect_cmd(id: str, pattern: str, regex: bool, timeout: str, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let timeout_ms: u64 = bgrun.cli.parse_duration_arg(timeout)?
+    if !json {
+        std.sys.Stdio.eprintln("Waiting for pattern in job ${id} (timeout: ${timeout})...")
+    }
+    let command: bgrun.proto.Command = bgrun.proto.Command.Expect {
+        id: id.clone(),
+        pattern: pattern.clone(),
+        is_regex: regex,
+        timeout_ms,
+    }
+    let data: std.json.Value = bgrun.cli.rpc_once(command)?
+    if json {
+        bgrun.cli.out_line(data.encode())?
+    } else if bgrun.cli.json_bool(data, "matched", false) {
+        let line: u64 = bgrun.cli.json_u64(data, "line_number", 0)
+        let content: str = bgrun.cli.json_str(data, "content") ?? ""
+        bgrun.cli.out_line("Pattern matched at line ${line}: ${content}")?
+    } else {
+        bgrun.cli.out_line("Pattern did not match before timeout")?
+    }
+}

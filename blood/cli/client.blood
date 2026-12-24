@@ -1,5 +1,28 @@
 namespace bgrun.cli
 
+/// Largest line-buffer capacity retained between frames. Oversized frames
+/// (large MCP requests or streaming log lines) release their storage instead
+/// of keeping the high-water mark for the life of the process.
+pub const MAX_RETAINED_LINE_BUFFER: u64 = 65536
+
+/// Capacity used when replacing an oversized line buffer.
+pub const MIN_LINE_BUFFER_CAPACITY: u64 = 4096
+
+/// Replaces `buffer` with a fresh small buffer when it retained an oversized
+/// capacity, preserving any unread bytes already in the buffer.
+pub fn compact_line_buffer(mut buffer: std.bytes.Bytes) {
+    if std.bytes.Bytes.cap(buffer) <= MAX_RETAINED_LINE_BUFFER {
+        return
+    }
+    let keep: u64 = std.bytes.Bytes.len(buffer)
+    let cap: u64 = if keep > MIN_LINE_BUFFER_CAPACITY { keep } else { MIN_LINE_BUFFER_CAPACITY }
+    let replacement: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    if keep > 0u64 {
+        replacement.push_bytes(std.bytes.Bytes.view_of(buffer))
+    }
+    let _ = std.mem.replace(mut buffer, move replacement)
+}
+
 /// A newline-framed JSON client for the bgrun daemon's Unix socket.
 ///
 /// The descriptor is kept as a raw integer so the client stays discardable
@@ -69,10 +92,10 @@ pub fn net_recv_upto(raw: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> u64
     outcome?
 }
 
-/// Writes raw text followed by the framing newline.
+/// Writes raw text followed by the framing newline in one send.
 pub fn send_text(client: DaemonClient, text: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
-    bgrun.cli.net_send(client.raw, text)?
-    bgrun.cli.net_send(client.raw, "\n")?
+    let frame: str = "${text}\n"
+    bgrun.cli.net_send(client.raw, frame)?
 }
 
 /// Writes raw bytes to the socket.
@@ -107,6 +130,7 @@ pub fn recv_line(mut client: DaemonClient) -> Option<str> needs { std.sys.Net } 
                 let raw: [u8] = std.bytes.Bytes.view_range(client.buf, 0, at)
                 let text: str = std.bytes.to_str(raw)?
                 std.bytes.Bytes.consume(mut client.buf, at + 1)
+                bgrun.cli.compact_line_buffer(mut client.buf)
                 return .Some(text)
             }
             .None => {
@@ -115,8 +139,9 @@ pub fn recv_line(mut client: DaemonClient) -> Option<str> needs { std.sys.Net } 
                     if client.buf.is_empty() {
                         return Option.None
                     }
-                    let text: str = client.buf.clone().into_str()?
+                    let text: str = std.bytes.to_str(std.bytes.Bytes.view_of(client.buf))?
                     std.bytes.Bytes.clear(mut client.buf)
+                    bgrun.cli.compact_line_buffer(mut client.buf)
                     return .Some(text)
                 }
             }
@@ -147,22 +172,37 @@ pub fn read_response(mut client: DaemonClient) -> std.json.Value needs { std.sys
     response.data ?? std.json.Value.Null
 }
 
+/// Reads one typed response frame, normalizing readiness tags first.
+pub fn read_response_typed<T: std.Json>(mut client: DaemonClient) -> T needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.json.Bad, bgrun.cli.CliError } {
+    let line: str = match bgrun.cli.recv_line(mut client)? {
+        .Some(text) => text,
+        .None => fail bgrun.cli.CliError { message: "daemon closed the connection" },
+    }
+    let normalized: str = bgrun.cli.blood_readiness_tags(line)
+    let response: bgrun.proto.Response<T> = bgrun.proto.Response.decode<T>(normalized)?
+    if !response.ok {
+        let message: str = response.error ?? "unknown daemon error"
+        fail bgrun.cli.CliError { message }
+    }
+    match response.data {
+        .Some(data) => data,
+        .None => fail std.json.Bad {
+            at: 0,
+            field: .Some("data"),
+            expected: "successful response data",
+            found: .Null,
+        },
+    }
+}
+
 /// Sends one command and returns the response's `data` (or JSON null).
 pub fn rpc(mut client: DaemonClient, command: bgrun.proto.Command) -> std.json.Value needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno, bgrun.cli.CliError } {
     bgrun.cli.send_request(client, command)?
     bgrun.cli.read_response(mut client)?
 }
 
-/// Sends an already-encoded command object and returns the response data.
-pub fn rpc_raw(mut client: DaemonClient, command_json: str) -> std.json.Value needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno, bgrun.cli.CliError } {
-    let id: str = bgrun.cli.new_request_id()?
-    let frame: str = bgrun.cli.encode_raw_request(id, command_json)
-    bgrun.cli.send_text(client, frame)?
-    bgrun.cli.read_response(mut client)?
-}
-
-/// Sends one command and decodes its `data` into `T`.
+/// Sends one command and decodes its `data` directly into `T`.
 pub fn rpc_typed<T: std.Json>(mut client: DaemonClient, command: bgrun.proto.Command) -> T needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno, bgrun.cli.CliError } {
-    let value: std.json.Value = bgrun.cli.rpc(mut client, command)?
-    std.json.decode<T>(value.encode())?
+    bgrun.cli.send_request(client, command)?
+    bgrun.cli.read_response_typed<T>(mut client)?
 }

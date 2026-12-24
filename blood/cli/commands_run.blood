@@ -345,8 +345,7 @@ pub fn run_cmd(move options: bgrun.cli.RunOptions, json: bool) needs { std.sys.E
         args.readiness = bgrun.cli.or_opt(args.readiness, cfg.readiness)
     }
 
-    let data: std.json.Value = bgrun.cli.rpc_raw(mut client, bgrun.cli.run_command_json(args))?
-    let record: bgrun.proto.JobRecord = std.json.decode<bgrun.proto.JobRecord>(data.encode())?
+    let record: bgrun.proto.JobRecord = bgrun.cli.rpc_typed(mut client, bgrun.proto.Command.Run(args))?
     bgrun.cli.print_job(record, json)?
     if want_wait {
         let timeout_ms: u64 = bgrun.cli.parse_duration_arg(wait_timeout)?

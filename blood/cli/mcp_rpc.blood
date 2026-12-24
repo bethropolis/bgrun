@@ -1,0 +1,267 @@
+namespace bgrun.cli
+
+// ---------------------------------------------------------------------------
+// JSON-RPC framing
+// ---------------------------------------------------------------------------
+
+/// Removes and returns the last `key` member from an owned JSON object's
+/// parallel key/value buffers (matching `Value.get_view` duplicate rules).
+pub fn take_object_member(mut keys: buf<str>, mut values: buf<std.json.Value>, key: str) -> Option<std.json.Value> {
+    let n: u64 = std.num.min<u64>(std.buf.len(keys), std.buf.len(values))
+    std.buf.truncate(mut keys, n)
+    std.buf.truncate(mut values, n)
+    let suffix_keys: buf<str> = std.buf.new()
+    let suffix_values: buf<std.json.Value> = std.buf.new()
+    while std.buf.len(keys) > 0u64 {
+        let k: str = std.buf.pop(mut keys)
+        let v: std.json.Value = std.buf.pop(mut values)
+        if k == key {
+            while std.buf.len(suffix_keys) > 0u64 {
+                std.buf.push(mut keys, std.buf.pop(mut suffix_keys))
+                std.buf.push(mut values, std.buf.pop(mut suffix_values))
+            }
+            return .Some(v)
+        }
+        std.buf.push(mut suffix_keys, move k)
+        std.buf.push(mut suffix_values, move v)
+    }
+    while std.buf.len(suffix_keys) > 0u64 {
+        std.buf.push(mut keys, std.buf.pop(mut suffix_keys))
+        std.buf.push(mut values, std.buf.pop(mut suffix_values))
+    }
+    Option.None
+}
+
+/// Moves up to two named members out of an owned JSON object.
+pub fn take_object_members(move source: std.json.Value, first_key: str, second_key: str) -> (Option<std.json.Value>, Option<std.json.Value>) {
+    match source {
+        .Object { keys, values } => {
+            let first: Option<std.json.Value> = bgrun.cli.take_object_member(mut keys, mut values, first_key)
+            let second: Option<std.json.Value> = bgrun.cli.take_object_member(mut keys, mut values, second_key)
+            (first, second)
+        }
+        _ => (Option.None, Option.None),
+    }
+}
+
+/// An empty JSON object.
+pub fn empty_object_value() -> std.json.Value {
+    let keys: buf<str> = std.buf.new()
+    let values: buf<std.json.Value> = std.buf.new()
+    std.json.Value.Object { keys, values }
+}
+
+/// Encodes a successful JSON-RPC response.
+pub fn rpc_ok(id: std.json.Value, result: std.json.Value) -> str {
+    let id_json: str = std.json.encode(id)
+    let result_json: str = std.json.encode(result)
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_json}}"
+}
+
+/// Encodes a JSON-RPC error response.
+pub fn rpc_error(id: std.json.Value, code: i64, message: str) -> str {
+    let id_json: str = std.json.encode(id)
+    let message_json: str = std.json.encode(message)
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":{\"code\":${code},\"message\":${message_json}}}"
+}
+
+/// The `initialize` result for a requested protocol version.
+pub fn initialize_result(params: std.json.Value) -> std.json.Value {
+    let requested: Option<str> = bgrun.cli.member_str(params, "protocolVersion")
+    let chosen: str = match requested {
+        .Some(version) => {
+            if bgrun.cli.MCP_PROTOCOL_VERSIONS.contains(version.clone()) {
+                version
+            } else {
+                "2025-06-18"
+            }
+        }
+        .None => "2025-06-18",
+    }
+    let tools: std.json.ObjectBuilder = std.json.object()
+    tools.push("listChanged", std.json.Value.Bool { value: false })
+    let capabilities: std.json.ObjectBuilder = std.json.object()
+    capabilities.push("tools", tools.finish())
+    let server_info: std.json.ObjectBuilder = std.json.object()
+    server_info.push("name", std.json.Value.Str { value: "bgrun" })
+    server_info.push("version", std.json.Value.Str { value: "0.8.0" })
+    let result: std.json.ObjectBuilder = std.json.object()
+    result.push("protocolVersion", std.json.Value.Str { value: chosen })
+    result.push("capabilities", capabilities.finish())
+    result.push("serverInfo", server_info.finish())
+    result.push("instructions", std.json.Value.Str { value: bgrun.cli.MCP_INSTRUCTIONS })
+    result.finish()
+}
+
+/// Handles one JSON-RPC frame, returning the response frame (if any).
+pub fn handle_frame(frame: str) -> Option<str> needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let request: std.json.Value = try {
+        std.json.Value.parse(frame)?
+    } catch {
+        std.json.Bad { .. } => return .Some(bgrun.cli.rpc_error(std.json.Value.Null, -32700, "parse error: invalid JSON")),
+    }
+    let fields: (Option<std.json.Value>, Option<std.json.Value>, Option<std.json.Value>, Option<std.json.Value>) = match move request {
+        .Object { keys, values } => {
+            let id_member: Option<std.json.Value> = bgrun.cli.take_object_member(mut keys, mut values, "id")
+            let jsonrpc_member: Option<std.json.Value> = bgrun.cli.take_object_member(mut keys, mut values, "jsonrpc")
+            let method_member: Option<std.json.Value> = bgrun.cli.take_object_member(mut keys, mut values, "method")
+            let params_member: Option<std.json.Value> = bgrun.cli.take_object_member(mut keys, mut values, "params")
+            (id_member, jsonrpc_member, method_member, params_member)
+        }
+        _ => return .Some(bgrun.cli.rpc_error(std.json.Value.Null, -32700, "parse error: expected a JSON-RPC object")),
+    }
+    let (id_member, jsonrpc_member, method_member, params_member) = fields
+    let id: std.json.Value = match id_member {
+        .Some(value) => {
+            if value.is_null() {
+                return Option.None
+            }
+            value
+        }
+        .None => return Option.None,
+    }
+    let jsonrpc: str = match jsonrpc_member {
+        .Some(value) => match value {
+            .Str { value } => value,
+            _ => "",
+        },
+        .None => "",
+    }
+    if jsonrpc != "2.0" {
+        return .Some(bgrun.cli.rpc_error(id, -32600, "unsupported jsonrpc version: ${jsonrpc}"))
+    }
+    let method: str = match method_member {
+        .Some(value) => match value {
+            .Str { value } => value,
+            _ => "",
+        },
+        .None => "",
+    }
+    let params: std.json.Value = match params_member {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    if method == "initialize" {
+        return .Some(bgrun.cli.rpc_ok(id, bgrun.cli.initialize_result(params)))
+    }
+    if method == "ping" {
+        return .Some(bgrun.cli.rpc_ok(id, bgrun.cli.empty_object_value()))
+    }
+    if method == "tools/list" {
+        let result: std.json.Value = try {
+            bgrun.cli.tools_result()?
+        } catch {
+            std.json.Bad { .. } => return .Some(bgrun.cli.rpc_error(id, -32603, "tool registry is not valid JSON")),
+        }
+        // Refuse to serve a registry with no named tools: clients would see an
+        // empty tool list and have nothing to call.
+        let names: Vec<str> = bgrun.cli.tool_names_from_result(result)
+        if names.is_empty() {
+            return .Some(bgrun.cli.rpc_error(id, -32603, "tool registry is empty"))
+        }
+        return .Some(bgrun.cli.rpc_ok(id, result))
+    }
+    if method == "tools/call" {
+        return .Some(bgrun.cli.call_tool(id, move params))
+    }
+    if method == "initialized" || method == "notifications/initialized" {
+        return .Some(bgrun.cli.rpc_ok(id, bgrun.cli.empty_object_value()))
+    }
+    .Some(bgrun.cli.rpc_error(id, -32601, "method not found: ${method}"))
+}
+
+/// Handles `tools/call`: argument errors are -32602, daemon failures are
+/// tool results with `isError: true`.
+pub fn call_tool(id: std.json.Value, move params: std.json.Value) -> str needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let (name_member, arguments_member) = bgrun.cli.take_object_members(move params, "name", "arguments")
+    let name: str = match name_member {
+        .Some(value) => match value {
+            .Str { value } => value,
+            _ => return bgrun.cli.rpc_error(id, -32602, "tools/call requires a tool name"),
+        },
+        .None => return bgrun.cli.rpc_error(id, -32602, "tools/call requires a tool name"),
+    }
+    let arguments: std.json.Value = match arguments_member {
+        .Some(member) => member,
+        .None => bgrun.cli.empty_object_value(),
+    }
+    let command: bgrun.proto.Command = try {
+        bgrun.cli.build_command(name, arguments)?
+    } catch {
+        bgrun.cli.ToolError { message } => return bgrun.cli.rpc_error(id, -32602, message),
+    }
+    // Only `run` and `list` consult their raw arguments after mapping; release
+    // any large unused argument payload before the daemon round trip.
+    if name != "run" && name != "list" {
+        let _dropped: std.json.Value = std.mem.replace(mut arguments, move bgrun.cli.empty_object_value())
+    }
+    let outcome: bgrun.cli.ToolOutcome = bgrun.cli.execute_tool(name, command, arguments)
+    bgrun.cli.rpc_ok(id, bgrun.cli.tool_outcome_value(move outcome))
+}
+
+// ---------------------------------------------------------------------------
+// Server loop
+// ---------------------------------------------------------------------------
+
+/// Trims ASCII whitespace around an owned frame without copying frames that
+/// are already tight (the normal single-line JSON case).
+pub fn trim_frame(move text: str) -> str {
+    if text.is_empty() {
+        return text
+    }
+    let first: u8 = text.byte(0)
+    let last: u8 = text.byte(text.len - 1u64)
+    if first > 32u8 && last > 32u8 {
+        return text
+    }
+    std.text.trim(text)
+}
+
+/// Reads one newline-terminated frame from stdin, or `Option.None` at EOF.
+pub fn read_stdin_line(mut buffer: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    loop {
+        let view: [u8] = std.bytes.Bytes.view_of(buffer)
+        match std.bytes.find_byte_opt(view, 10u8) {
+            .Some(at) => {
+                let raw: [u8] = std.bytes.Bytes.view_range(buffer, 0, at)
+                let text: str = std.bytes.to_str(raw)?
+                std.bytes.Bytes.consume(mut buffer, at + 1)
+                bgrun.cli.compact_line_buffer(mut buffer)
+                return .Some(text)
+            }
+            .None => {
+                let n: u64 = std.sys.Stdio.read_in(mut buffer)?
+                if n == 0u64 {
+                    if buffer.is_empty() {
+                        return Option.None
+                    }
+                    let text: str = std.bytes.to_str(std.bytes.Bytes.view_of(buffer))?
+                    std.bytes.Bytes.clear(mut buffer)
+                    bgrun.cli.compact_line_buffer(mut buffer)
+                    return .Some(text)
+                }
+            }
+        }
+    }
+}
+
+/// Runs the stateless stdio MCP server until stdin closes.
+pub fn mcp_cmd() -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let line: Option<str> = bgrun.cli.read_stdin_line(mut buffer)?
+        match line {
+            .Some(text) => {
+                let trimmed: str = bgrun.cli.trim_frame(move text)
+                if trimmed.is_empty() {
+                    continue
+                }
+                match bgrun.cli.handle_frame(trimmed) {
+                    .Some(response) => bgrun.cli.out_line(response)?,
+                    .None => (),
+                }
+            }
+            .None => break,
+        }
+    }
+}

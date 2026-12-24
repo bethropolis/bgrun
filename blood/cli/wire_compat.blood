@@ -13,45 +13,5 @@ pub fn rust_readiness_tags(move text: str) -> str {
 
 /// Readiness tags already use the daemon's snake_case spelling.
 pub fn blood_readiness_tags(move text: str) -> str {
-    text
-}
-
-/// A request frame from an already-encoded command object.
-pub fn encode_raw_request(id: str, command_json: str) -> str {
-    let id_json: str = std.json.encode(id)
-    let stop: u64 = command_json.len - 1
-    let body: str = command_json[1..stop]
-    "{\"id\":${id_json},${body}}"
-}
-
-/// The command JSON for a Run with the daemon's readiness tags.
-pub fn run_command_json(args: bgrun.proto.RunArgs) -> str {
-    let args_json: str = bgrun.cli.rust_readiness_tags(std.json.encode(args))
-    "{\"command\":\"Run\",\"args\":${args_json}}"
-}
-
-/// The command JSON for a RunGroup with the daemon's readiness tags.
-pub fn run_group_command_json(jobs: Vec<bgrun.proto.RunArgs>) -> str {
-    let jobs_json: str = "["
-    for i in 0..jobs.len() {
-        if i > 0u64 {
-            jobs_json.push(",")
-        }
-        let job: bgrun.proto.RunArgs = match jobs.get_view(i) {
-            .Some(value) => value.to_owned(),
-            .None => bgrun.proto.RunArgs { cmd: [] },
-        }
-        jobs_json.push(bgrun.cli.rust_readiness_tags(std.json.encode(job)))
-    }
-    jobs_json.push("]")
-    "{\"command\":\"RunGroup\",\"args\":{\"jobs\":${jobs_json}}}"
-}
-
-/// The raw command JSON for commands carrying readiness, or `Option.None`.
-pub fn readiness_command_json(command: bgrun.proto.Command) -> Option<str> {
-    match command {
-        .Run(args) => .Some(bgrun.cli.run_command_json(args)),
-        .RunGroup { jobs } => .Some(bgrun.cli.run_group_command_json(jobs)),
-        _ => Option.None,
-    }
+    bgrun.cli.rust_readiness_tags(text)
 }

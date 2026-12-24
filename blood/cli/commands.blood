@@ -21,6 +21,20 @@ pub fn connect_daemon() -> DaemonClient needs { std.sys.Env, std.sys.Unix, std.s
     bgrun.cli.connect(socket)?
 }
 
+/// Sends one command over an auto-started daemon connection and closes it.
+pub fn rpc_once(command: bgrun.proto.Command) -> std.json.Value needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let client: DaemonClient = bgrun.cli.connect_daemon()?
+    defer { bgrun.cli.shutdown(mut client) }
+    bgrun.cli.rpc(mut client, command)?
+}
+
+/// Sends one command over an auto-started daemon connection and decodes `T`.
+pub fn rpc_typed_once<T: std.Json>(command: bgrun.proto.Command) -> T needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let client: DaemonClient = bgrun.cli.connect_daemon()?
+    defer { bgrun.cli.shutdown(mut client) }
+    bgrun.cli.rpc_typed<T>(mut client, command)?
+}
+
 /// Asks a yes/no question on the terminal; only called when stdin is a TTY.
 pub fn confirm(prompt: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
     bgrun.cli.out("${prompt} [y/N] ")?
@@ -34,592 +48,54 @@ pub fn confirm(prompt: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoEr
     answer == "y" || answer == "yes"
 }
 
-/// Prints the derived help page.
-pub fn print_help() -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let spec: cli.Spec = cli.describe<bgrun.cli.Cli>("bgrun")
-    let text: str = cli.help(spec, cli.ROOT_CMD, cli.HelpLevel.Long)
-    bgrun.cli.out_line(text)?
+// ---------------------------------------------------------------------------
+// Runtime entry / dispatch
+// ---------------------------------------------------------------------------
+
+/// The program entry.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+        std.os.Libc, std.os.ExitCleanup,
+    } {
+        bgrun.cli.entry()
+    }
 }
 
-/// Prints help for the root command or a named subcommand.
-pub fn print_topic_help(topic: Option<str>) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let spec: cli.Spec = cli.describe<bgrun.cli.Cli>("bgrun")
-    let command: cli.CmdId = match topic {
-        .Some(name) => match cli.Spec.find_child(spec, cli.ROOT_CMD, name) {
-            .Some(found) => found,
-            .None => {
-                bgrun.cli.out_line("unknown command: ${name}")?
-                return
-            },
+/// Parses argv and dispatches, failures as `error: ...` on stderr.
+pub fn entry() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Poll, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+    try {
+        let args: bgrun.cli.Cli = cli.parse_self<bgrun.cli.Cli>()?
+        bgrun.cli.dispatch(move args)?
+    } catch {
+        cli.Usage { message, usage, code, kind } => cli.report(cli.Usage {
+            message,
+            usage,
+            code,
+            kind,
+        }),
+        bgrun.cli.CliError { message } => {
+            std.sys.Stdio.eprintln("error: ${message}")
+            1
         },
-        .None => cli.ROOT_CMD,
-    }
-    let text: str = cli.help(spec, command, cli.HelpLevel.Long)
-    bgrun.cli.out_line(text)?
-}
-
-/// Ensures the daemon is up and then launches the TUI.
-///
-/// TODO(bgrun.tui): replace the message below with `bgrun.tui.run()` once
-/// `bgrun.tui` exports its entry point. The daemon is already ensured, which
-/// is the part of the contract the CLI owns.
-pub fn run_tui_cmd() -> u8 needs {
-    std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock,
-    std.sys.Net, std.sys.Poll, std.tasks.Tasks,
-    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
-    std.os.Libc, std.os.ExitCleanup,
-} fails { bgrun.cli.CliError } {
-    let socket: str = bgrun.cli.socket_path()
-    bgrun.cli.ensure_daemon_running(socket)?
-    bgrun.tui.run(bgrun.tui.RunOptions {
-        socket: .Some(socket),
-        workspace: .None,
-        theme: .None,
-        settings_path: .None,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// schema / skill / completions
-// ---------------------------------------------------------------------------
-
-/// `bgrun schema [run|kill|tail]`.
-pub fn schema_cmd(command: Option<str>) -> () needs { std.sys.Stdio } fails { std.sys.IoError, bgrun.cli.CliError } {
-    let text: str = match command {
-        .Some(name) => {
-            if name == "run" {
-                bgrun.cli.SCHEMA_RUN
-            } else if name == "kill" {
-                bgrun.cli.SCHEMA_KILL
-            } else if name == "tail" {
-                bgrun.cli.SCHEMA_TAIL
-            } else {
-                fail bgrun.cli.CliError { message: "unknown command: ${name} (valid: run, kill, tail)" }
-            }
-        }
-        .None => bgrun.cli.SCHEMA_COMMAND,
-    }
-    bgrun.cli.out(text)?
-}
-
-/// Expands `~/...` or a leading `.` the way the Rust skill installer does.
-pub fn resolve_install_path(path: str) -> str needs { std.sys.Env } fails { bgrun.cli.CliError } {
-    if std.text.starts_with(path, "~/") {
-        let home: Option<str> = std.sys.Env.var_non_empty("HOME")
-        let rest: str = path[2..].clone()
-        return match home {
-            .Some(base) => std.path.join(base, rest),
-            .None => fail bgrun.cli.CliError { message: "HOME environment variable not set" },
-        }
-    }
-    if std.text.starts_with(path, ".") {
-        return std.path.join(bgrun.cli.cwd(), path)
-    }
-    path.clone()
-}
-
-/// The install directories for a preset name, `all`, or a literal path.
-pub fn skill_targets(target: str, project: bool) -> Vec<str> needs { std.sys.Env } fails { bgrun.cli.CliError } {
-    let dirs: Vec<str> = Vec.new()
-    if target == "all" {
-        dirs.push(bgrun.cli.resolve_install_path(if project { ".opencode/skills" } else { "~/.config/opencode/skills" })?)
-        dirs.push(bgrun.cli.resolve_install_path(if project { ".claude/skills" } else { "~/.claude/skills" })?)
-        dirs.push(bgrun.cli.resolve_install_path(if project { ".codex/skills" } else { "~/.codex/skills" })?)
-        return dirs
-    }
-    if target == "opencode" {
-        dirs.push(bgrun.cli.resolve_install_path(if project { ".opencode/skills" } else { "~/.config/opencode/skills" })?)
-        return dirs
-    }
-    if target == "claude" {
-        dirs.push(bgrun.cli.resolve_install_path(if project { ".claude/skills" } else { "~/.claude/skills" })?)
-        return dirs
-    }
-    if target == "codex" {
-        dirs.push(bgrun.cli.resolve_install_path(if project { ".codex/skills" } else { "~/.codex/skills" })?)
-        return dirs
-    }
-    dirs.push(target.clone())
-    dirs
-}
-
-/// `bgrun skill install <target> [--project]`.
-pub fn skill_cmd(command: bgrun.cli.SkillCommands) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError } {
-    match command {
-        .Install { target, project } => {
-            let bases: Vec<str> = bgrun.cli.skill_targets(target, project)?
-            for base in bases {
-                let dir: str = std.path.join(base, "bgrun")
-                bgrun.cli.ensure_dir(dir)?
-                let skill_path: str = std.path.join(dir, "SKILL.md")
-                bgrun.cli.write_text(skill_path, bgrun.cli.SKILL_MD)?
-                bgrun.cli.out_line("Installed skill to ${skill_path}")?
-            }
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("error: ${bgrun.cli.io_kind_text(kind)}: ${path}")
+            1
+        },
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("error: invalid JSON from the daemon")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: malformed text")
+            1
+        },
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("error: operating system call failed")
+            1
         },
     }
-}
-
-/// `bgrun completions` handling: scripts, man page, or live candidates.
-pub fn completions_cmd(active_ids: bool, workspaces: bool, shell: Option<str>, man: bool, json: bool) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
-    if man {
-        bgrun.cli.out(bgrun.cli.MAN_PAGE)?
-        return
-    }
-    match shell {
-        .Some(name) => {
-            let text: str = if name == "fish" {
-                bgrun.cli.COMPLETION_FISH
-            } else if name == "bash" {
-                bgrun.cli.COMPLETION_BASH
-            } else if name == "zsh" {
-                bgrun.cli.COMPLETION_ZSH
-            } else {
-                fail bgrun.cli.CliError { message: "unsupported shell: '${name}'. Supported: fish, bash, zsh" }
-            }
-            bgrun.cli.out(text)?
-            return
-        }
-        .None => (),
-    }
-    if !active_ids && !workspaces {
-        return
-    }
-    let socket: str = bgrun.cli.socket_path()
-    if !bgrun.cli.can_connect(socket) {
-        return
-    }
-    let client: DaemonClient = bgrun.cli.connect(socket)?
-    let data: std.json.Value = bgrun.cli.rpc(mut client, bgrun.proto.Command.List { workspace: Option.None })?
-    let records: Vec<bgrun.proto.JobRecord> = std.json.decode<Vec<bgrun.proto.JobRecord>>(data.encode())?
-    if active_ids {
-        for record in records {
-            let name: str = record.name ?? "unnamed"
-            bgrun.cli.out_line("${bgrun.cli.short_id(record.id)}\t${name} (${bgrun.proto.JobState.text(record.state)})")?
-        }
-    } else {
-        let seen: std.Set<str> = std.Set.new()
-        for record in records {
-            match record.workspace {
-                .Some(workspace) => {
-                    if seen.insert(workspace.clone()) {
-                        bgrun.cli.out_line(workspace)?
-                    }
-                }
-                .None => (),
-            }
-        }
-    }
-    let _ = json
-    bgrun.cli.shutdown(mut client)
-}
-
-// ---------------------------------------------------------------------------
-// Job commands
-// ---------------------------------------------------------------------------
-
-/// `bgrun list`.
-pub fn list_cmd(workspace: Option<str>, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
-    let client: DaemonClient = bgrun.cli.connect_daemon()?
-    let data: std.json.Value = bgrun.cli.rpc(mut client, bgrun.proto.Command.List { workspace: workspace.clone() })?
-    let records: Vec<bgrun.proto.JobRecord> = std.json.decode<Vec<bgrun.proto.JobRecord>>(data.encode())?
-    records.sort_by { a, b => std.text.cmp(a.started_at, b.started_at) }
-    bgrun.cli.print_jobs(records, json)?
-    bgrun.cli.shutdown(mut client)
-}
-
-/// `bgrun status`.
-pub fn status_cmd(id: str, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
-    let client: DaemonClient = bgrun.cli.connect_daemon()?
-    let status: bgrun.proto.JobStatus = bgrun.cli.rpc_typed(mut client, bgrun.proto.Command.Status { id: id.clone() })?
-    bgrun.cli.print_status(status, json)?
-    bgrun.cli.shutdown(mut client)
-}
-
-/// `bgrun kill`.
-pub fn kill_cmd(id: Option<str>, workspace: Option<str>, force: bool, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
-    if id.is_none() && workspace.is_none() {
-        fail bgrun.cli.CliError { message: "either --id or --workspace must be specified" }
-    }
-    let interactive: bool = std.sys.Stdio.is_tty(0)
-    if workspace.is_some() && !force && interactive && !json {
-        if !bgrun.cli.confirm("Kill all jobs in this workspace?")? {
-            bgrun.cli.out_line("Aborted.")?
-            return
-        }
-    }
-    let client: DaemonClient = bgrun.cli.connect_daemon()?
-    let args: bgrun.proto.KillArgs = bgrun.proto.KillArgs { id: id.clone(), workspace: workspace.clone() }
-    let data: std.json.Value = bgrun.cli.rpc(mut client, bgrun.proto.Command.Kill(args))?
-    if json {
-        bgrun.cli.out_line(data.encode())?
-    } else {
-        match id {
-            .Some(value) => bgrun.cli.out_line("Killed job ${value}")?,
-            .None => bgrun.cli.out_line("Killed")?,
-        }
-    }
-    bgrun.cli.shutdown(mut client)
-}
-
-/// `bgrun stop`.
-pub fn stop_cmd(id: str, timeout: str, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
-    let timeout_ms: u64 = bgrun.cli.parse_duration_arg(timeout)?
-    let client: DaemonClient = bgrun.cli.connect_daemon()?
-    let data: std.json.Value = bgrun.cli.rpc(mut client, bgrun.proto.Command.Stop { id: id.clone(), timeout_ms })?
-    if json {
-        bgrun.cli.out_line(data.encode())?
-    } else {
-        bgrun.cli.out_line("Stopped job ${id}")?
-    }
-    bgrun.cli.shutdown(mut client)
-}
-
-/// `bgrun restart`.
-pub fn restart_cmd(id: str, timeout: str, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
-    let timeout_ms: u64 = bgrun.cli.parse_duration_arg(timeout)?
-    let client: DaemonClient = bgrun.cli.connect_daemon()?
-    let record: bgrun.proto.JobRecord = bgrun.cli.rpc_typed(mut client, bgrun.proto.Command.Restart { id: id.clone(), timeout_ms })?
-    bgrun.cli.print_job(record, json)?
-    bgrun.cli.shutdown(mut client)
-}
-
-/// `bgrun wait`.
-pub fn wait_cmd(id: str, timeout: str, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
-    let timeout_ms: u64 = bgrun.cli.parse_duration_arg(timeout)?
-    let client: DaemonClient = bgrun.cli.connect_daemon()?
-    if !json {
-        std.sys.Stdio.eprintln("Waiting for job ${id} (timeout: ${timeout})...")
-    }
-    let result: bgrun.proto.WaitResult = bgrun.cli.rpc_typed(mut client, bgrun.proto.Command.Wait { id: id.clone(), timeout_ms })?
-    bgrun.cli.print_wait_result(id, result, json)?
-    bgrun.cli.shutdown(mut client)
-}
-
-/// Prints a wait outcome in human or JSON form (shared by `wait` and `run --wait`).
-pub fn print_wait_result(id: str, result: bgrun.proto.WaitResult, json: bool) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if json {
-        bgrun.cli.out_line(std.json.encode(result))?
-        return
-    }
-    if result.ready {
-        bgrun.cli.out_line("Job ${id} is ready (${result.elapsed_ms}ms)")?
-    } else {
-        match result.state {
-            .Some(state) => {
-                let code: str = match result.exit_code {
-                    .Some(c) => ", exit_code=${c}",
-                    .None => "",
-                }
-                bgrun.cli.out_line("Job ${id} reached terminal state ${state}${code} (${result.elapsed_ms}ms)")?
-            }
-            .None => bgrun.cli.out_line("Job ${id} did not become ready within ${result.elapsed_ms}ms")?,
-        }
-    }
-}
-
-/// `bgrun send`.
-pub fn send_cmd(id: str, data: Option<str>, newline: bool, enter: bool, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
-    let payload: str = if enter {
-        match data {
-            .Some(text) => "${text}\n",
-            .None => "\n",
-        }
-    } else if newline {
-        std.sys.Stdio.eprintln("warning: --newline is deprecated, use --enter instead")
-        match data {
-            .Some(text) => "${text}\n",
-            .None => fail bgrun.cli.CliError { message: "send: --newline requires data" },
-        }
-    } else {
-        match data {
-            .Some(text) => text.clone(),
-            .None => fail bgrun.cli.CliError { message: "send: provide data, --enter, or --newline" },
-        }
-    }
-    let client: DaemonClient = bgrun.cli.connect_daemon()?
-    let value: std.json.Value = bgrun.cli.rpc(mut client, bgrun.proto.Command.Send { id: id.clone(), data: payload })?
-    if json {
-        bgrun.cli.out_line(value.encode())?
-    } else {
-        bgrun.cli.out_line("Sent stdin to job ${id}")?
-    }
-    bgrun.cli.shutdown(mut client)
-}
-
-/// `bgrun stats`.
-pub fn stats_cmd(id: str, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
-    let client: DaemonClient = bgrun.cli.connect_daemon()?
-    let stats: bgrun.proto.ResourceStats = bgrun.cli.rpc_typed(mut client, bgrun.proto.Command.Stats { id: id.clone() })?
-    bgrun.cli.print_stats(id, stats, json)?
-    bgrun.cli.shutdown(mut client)
-}
-
-/// `bgrun clean`.
-pub fn clean_cmd(workspace: Option<str>, force: bool, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
-    if !force && !json {
-        let prompt: str = if workspace.is_some() {
-            "Remove all terminated jobs in this workspace?"
-        } else {
-            "Remove all terminated jobs?"
-        }
-        if !bgrun.cli.confirm(prompt)? {
-            bgrun.cli.out_line("Aborted.")?
-            return
-        }
-    }
-    let client: DaemonClient = bgrun.cli.connect_daemon()?
-    let result: bgrun.proto.CleanResult = bgrun.cli.rpc_typed(mut client, bgrun.proto.Command.Clean { workspace: workspace.clone() })?
-    if json {
-        bgrun.cli.out_line(std.json.encode(result))?
-    } else {
-        bgrun.cli.out_line("Removed ${result.removed} terminated job(s).")?
-    }
-    bgrun.cli.shutdown(mut client)
-}
-
-// ---------------------------------------------------------------------------
-// Log commands
-// ---------------------------------------------------------------------------
-
-/// `bgrun tail`, including `--follow` streaming.
-pub fn tail_cmd(id: str, lines: u64, digest: bool, level: Option<str>, stream: Option<str>, strip_ansi: bool, follow: bool, filter_regex: Option<str>, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
-    let socket: str = bgrun.cli.socket_path()
-    bgrun.cli.ensure_daemon_running(socket)?
-    let client: DaemonClient = bgrun.cli.connect(socket)?
-    let args: bgrun.proto.TailArgs = bgrun.proto.TailArgs {
-        id: id.clone(),
-        lines,
-        digest,
-        level: level.clone(),
-        strip_ansi,
-        stream: stream.clone(),
-        cursor: Option.None,
-        follow,
-        filter_regex: filter_regex.clone(),
-    }
-    let data: std.json.Value = bgrun.cli.rpc(mut client, bgrun.proto.Command.Tail(args))?
-    if json {
-        bgrun.cli.out_line(data.encode())?
-    } else if digest {
-        let summary: std.json.Value = match data.get_view("digest") {
-            .Some(member) => member.to_owned(),
-            .None => data.clone(),
-        }
-        let total: u64 = bgrun.cli.json_u64(summary, "total_lines", 0)
-        let errors: u64 = bgrun.cli.json_u64(summary, "errors", 0)
-        let warnings: u64 = bgrun.cli.json_u64(summary, "warnings", 0)
-        bgrun.cli.out_line("Lines: ${total}  Errors: ${errors}  Warnings: ${warnings}")?
-        match bgrun.cli.json_str(summary, "last_error") {
-            .Some(message) => bgrun.cli.out_line("Last error (line ${bgrun.cli.json_u64(summary, "last_error_line", 0)}): ${message}")?,
-            .None => (),
-        }
-        bgrun.cli.print_log_lines(data)?
-    } else {
-        bgrun.cli.print_log_lines(data)?
-    }
-    if follow {
-        bgrun.cli.tail_follow(socket, id, level, filter_regex, json)?
-    }
-    bgrun.cli.shutdown(mut client)
-}
-
-/// Streams live log lines after the initial tail.
-pub fn tail_follow(socket: str, id: str, level: Option<str>, filter_regex: Option<str>, json: bool) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
-    let client: DaemonClient = bgrun.cli.connect(socket)?
-    let command: bgrun.proto.Command = bgrun.proto.Command.StreamLogs {
-        id: id.clone(),
-        cursor: Option.None,
-        level: level.clone(),
-        filter_regex: filter_regex.clone(),
-    }
-    let request_id: str = bgrun.cli.send_request(client, command)?
-    let control_line: str = match bgrun.cli.recv_line(mut client)? {
-        .Some(text) => text,
-        .None => fail bgrun.cli.CliError { message: "tail --follow: daemon closed the connection" },
-    }
-    let control: bgrun.proto.Response<std.json.Value> = bgrun.proto.decode_response(control_line)?
-    if !control.ok {
-        let message: str = control.error ?? "stream failed"
-        fail bgrun.cli.CliError { message: "tail --follow: ${message}" }
-    }
-    let _ = request_id
-    loop {
-        match bgrun.cli.recv_line(mut client)? {
-            .Some(line) => {
-                let trimmed: str = std.text.trim(line)
-                if trimmed.is_empty() {
-                    continue
-                }
-                if json {
-                    bgrun.cli.out_line(trimmed)?
-                } else {
-                    let parsed: Option<std.json.Value> = try {
-                        .Some(std.json.Value.parse(trimmed)?)
-                    } catch {
-                        std.json.Bad { .. } => Option.None,
-                    }
-                    match parsed {
-                        .Some(value) => bgrun.cli.print_log_line(value)?,
-                        .None => (),
-                    }
-                }
-            }
-            .None => break,
-        }
-    }
-    bgrun.cli.shutdown(mut client)
-}
-
-/// `bgrun diff`.
-pub fn diff_cmd(id: str, lines: Option<u64>, stream: Option<str>, strip_ansi: bool, filter_regex: Option<str>, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
-    let client: DaemonClient = bgrun.cli.connect_daemon()?
-    let command: bgrun.proto.Command = bgrun.proto.Command.Diff {
-        id: id.clone(),
-        lines,
-        strip_ansi,
-        stream: stream.clone(),
-        filter_regex: filter_regex.clone(),
-    }
-    let data: std.json.Value = bgrun.cli.rpc(mut client, command)?
-    if json {
-        bgrun.cli.out_line(data.encode())?
-    } else {
-        bgrun.cli.print_log_lines(data)?
-        let count: u64 = match data.get_view("lines") {
-            .Some(member) => match member.to_owned() {
-                .List { items } => std.buf.len(items),
-                _ => 0u64,
-            },
-            .None => 0u64,
-        }
-        if count == 0u64 {
-            bgrun.cli.out_line("No new lines.")?
-        }
-    }
-    bgrun.cli.shutdown(mut client)
-}
-
-/// `bgrun export`.
-pub fn export_cmd(id: str, file: Option<str>, lines: Option<u64>, level: Option<str>, stream: Option<str>, strip_ansi: bool, filter_regex: Option<str>, since: Option<str>, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
-    let since_ms: Option<u64> = match since {
-        .Some(text) => .Some(bgrun.cli.parse_duration_arg(text)?),
-        .None => Option.None,
-    }
-    let default_name: str = "bgrun-${bgrun.cli.short_id(id)}.log"
-    let dest: str = file ?? default_name
-    let path: str = if std.text.starts_with(dest, "/") {
-        dest
-    } else {
-        std.path.join(bgrun.cli.cwd(), dest)
-    }
-    let client: DaemonClient = bgrun.cli.connect_daemon()?
-    let command: bgrun.proto.Command = bgrun.proto.Command.Export {
-        id: id.clone(),
-        path: path.clone(),
-        lines,
-        level: level.clone(),
-        stream: stream.clone(),
-        strip_ansi,
-        filter_regex: filter_regex.clone(),
-        since_ms,
-    }
-    let data: std.json.Value = bgrun.cli.rpc(mut client, command)?
-    if json {
-        bgrun.cli.out_line(data.encode())?
-    } else {
-        let count: u64 = bgrun.cli.json_u64(data, "lines", 0)
-        let at: str = bgrun.cli.json_str(data, "path") ?? path
-        bgrun.cli.out_line("Exported ${count} lines to ${at}")?
-    }
-    bgrun.cli.shutdown(mut client)
-}
-
-/// `bgrun screen`.
-pub fn screen_cmd(id: str, lines: u64, strip_ansi: bool, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
-    let client: DaemonClient = bgrun.cli.connect_daemon()?
-    let data: std.json.Value = bgrun.cli.rpc(mut client, bgrun.proto.Command.Screen { id: id.clone(), lines, strip_ansi })?
-    if json {
-        bgrun.cli.out_line(data.encode())?
-        return
-    }
-    match data {
-        .List { items } => {
-            for i in 0..std.buf.len(items) {
-                match items.get(i) {
-                    .Str { value } => bgrun.cli.out_line(value)?,
-                    _ => (),
-                }
-            }
-            if std.buf.len(items) == 0u64 {
-                bgrun.cli.out_line("(no output in screen buffer)")?
-            }
-        }
-        _ => bgrun.cli.out_line("(no output in screen buffer)")?,
-    }
-    bgrun.cli.shutdown(mut client)
-}
-
-/// `bgrun expect`.
-pub fn expect_cmd(id: str, pattern: str, regex: bool, timeout: str, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
-    let timeout_ms: u64 = bgrun.cli.parse_duration_arg(timeout)?
-    let client: DaemonClient = bgrun.cli.connect_daemon()?
-    if !json {
-        std.sys.Stdio.eprintln("Waiting for pattern in job ${id} (timeout: ${timeout})...")
-    }
-    let command: bgrun.proto.Command = bgrun.proto.Command.Expect {
-        id: id.clone(),
-        pattern: pattern.clone(),
-        is_regex: regex,
-        timeout_ms,
-    }
-    let data: std.json.Value = bgrun.cli.rpc(mut client, command)?
-    if json {
-        bgrun.cli.out_line(data.encode())?
-    } else if bgrun.cli.json_bool(data, "matched", false) {
-        let line: u64 = bgrun.cli.json_u64(data, "line_number", 0)
-        let content: str = bgrun.cli.json_str(data, "content") ?? ""
-        bgrun.cli.out_line("Pattern matched at line ${line}: ${content}")?
-    } else {
-        bgrun.cli.out_line("Pattern did not match before timeout")?
-    }
-    bgrun.cli.shutdown(mut client)
-}
-
-// ---------------------------------------------------------------------------
-// run-group
-// ---------------------------------------------------------------------------
-
-/// `bgrun run-group`.
-pub fn run_group_cmd(names: Vec<str>, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
-    if names.is_empty() {
-        fail bgrun.cli.CliError { message: "run-group: at least one job name is required" }
-    }
-    let client: DaemonClient = bgrun.cli.connect_daemon()?
-    let config: Option<bgrun.core.BgrunToml> = bgrun.cli.load_config()
-    let jobs: Vec<bgrun.proto.RunArgs> = Vec.new()
-    for name in names {
-        let resolved: Option<bgrun.proto.RunArgs> = match config {
-            .Some(cfg) => try {
-                .Some(bgrun.core.resolve_job_args(name, cfg)?)
-            } catch {
-                bgrun.core.ConfigError.JobNotFound { .. } | bgrun.core.ConfigError.ParseError { .. } | bgrun.core.ConfigError.InvalidRestartPolicy { .. } => Option.None,
-            },
-            .None => Option.None,
-        }
-        match resolved {
-            .Some(args) => jobs.push(args),
-            .None => jobs.push(bgrun.proto.RunArgs {
-                cmd: [name.clone()],
-                name: .Some(name.clone()),
-                pty: true,
-                cwd: .Some(bgrun.cli.cwd()),
-            }),
-        }
-    }
-    let data: std.json.Value = bgrun.cli.rpc_raw(mut client, bgrun.cli.run_group_command_json(jobs))?
-    let records: Vec<bgrun.proto.JobRecord> = std.json.decode<Vec<bgrun.proto.JobRecord>>(data.encode())?
-    bgrun.cli.print_jobs(records, json)?
-    bgrun.cli.shutdown(mut client)
 }
 
 // ---------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 namespace bgrun.cli
 
 test "MCP registry has the fifteen expected tools" {
-    let names: Vec<str> = bgrun.cli.tool_names()?
+    let names: Vec<str> = bgrun.cli.tool_names_from_result(bgrun.cli.tools_result()?)
     assert names.len() == 15u64
     for expected in ["run", "list", "status", "kill", "stop", "restart", "tail", "diff", "wait", "send", "stats", "run_group", "expect", "screen", "clean"] {
         assert names.contains(expected)
@@ -202,4 +202,76 @@ test "duration and size arguments reuse core parsers" {
         .None => (),
         .Some(_) => assert false,
     }
+}
+
+test "run tool arguments ignore wait-only fields" {
+    let run_args: std.json.Value = std.json.Value.parse("{\"cmd\":[\"python3\",\"-i\"],\"wait\":true,\"wait_timeout_ms\":5}")?
+    match bgrun.cli.build_command("run", run_args)? {
+        .Run(args) => {
+            assert args.cmd.len() == 2u64
+            assert args.pty
+        },
+        _ => assert false,
+    }
+}
+
+test "JSON-RPC envelopes keep the wire shape" {
+    let id: std.json.Value = std.json.Value.Str { value: "7" }
+    let result: std.json.Value = std.json.Value.parse("{\"ok\":true}")?
+    assert bgrun.cli.rpc_ok(id, result) == "{\"jsonrpc\":\"2.0\",\"id\":\"7\",\"result\":{\"ok\":true}}"
+    assert bgrun.cli.rpc_error(std.json.Value.Null, -32602, "missing id") == "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32602,\"message\":\"missing id\"}}"
+}
+
+test "tool outcomes render as MCP content blocks" {
+    let ok: std.json.Value = bgrun.cli.tool_outcome_value(bgrun.cli.ToolOutcome.success("hi"))
+    assert ok.encode() == "{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}"
+    let err: std.json.Value = bgrun.cli.tool_outcome_value(bgrun.cli.ToolOutcome.error("boom"))
+    assert err.encode() == "{\"content\":[{\"type\":\"text\",\"text\":\"boom\"}],\"isError\":true}"
+}
+
+test "owned object member extraction strips whitespace and keeps last duplicate" {
+    assert bgrun.cli.trim_frame("{\"a\":1}") == "{\"a\":1}"
+    assert bgrun.cli.trim_frame("  {\"a\":1}\r\n") == "{\"a\":1}"
+    assert bgrun.cli.trim_frame("   ").is_empty()
+    let value: std.json.Value = std.json.Value.parse("{\"a\":1,\"a\":2,\"b\":3}")?
+    match value {
+        .Object { keys, values } => {
+            let last: Option<std.json.Value> = bgrun.cli.take_object_member(mut keys, mut values, "a")
+            match last {
+                .Some(member) => assert member.encode() == "2",
+                .None => assert false,
+            }
+            let rest: std.json.Value = std.json.Value.Object { keys, values }
+            assert rest.encode() == "{\"a\":1,\"b\":3}"
+        }
+        _ => assert false,
+    }
+}
+
+test "oversized line buffers release capacity and keep leftovers" {
+    let buffer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200000u64)
+    buffer.push_str("tail")
+    bgrun.cli.compact_line_buffer(mut buffer)
+    assert std.bytes.Bytes.cap(buffer) <= bgrun.cli.MAX_RETAINED_LINE_BUFFER
+    assert buffer.to_str()? == "tail"
+    let small: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    small.push_str("x")
+    bgrun.cli.compact_line_buffer(mut small)
+    assert small.to_str()? == "x"
+}
+
+test "typed run and run group commands keep the wire shape" {
+    let args: bgrun.proto.RunArgs = bgrun.proto.RunArgs.new(["echo"])
+        .with_readiness(bgrun.proto.ReadinessStrategy.LogPattern("up"))
+    let run_text: str = bgrun.proto.encode_command(bgrun.proto.Command.Run(args))
+    assert run_text == "{\"command\":\"Run\",\"args\":{\"cmd\":[\"echo\"],\"name\":null,\"workspace\":null,\"readiness\":{\"log_pattern\":\"up\"},\"restart\":null,\"sandbox\":false,\"pty\":false,\"max_runtime_ms\":null,\"env\":{}}}"
+
+    let job_a: str = "{\"cmd\":[\"a\"],\"name\":null,\"workspace\":null,\"readiness\":null,\"restart\":null,\"sandbox\":false,\"pty\":false,\"max_runtime_ms\":null,\"env\":{}}"
+    let job_b: str = "{\"cmd\":[\"b\"],\"name\":null,\"workspace\":null,\"readiness\":null,\"restart\":null,\"sandbox\":false,\"pty\":false,\"max_runtime_ms\":null,\"env\":{}}"
+    let jobs: Vec<bgrun.proto.RunArgs> = [bgrun.proto.RunArgs.new(["a"]), bgrun.proto.RunArgs.new(["b"])]
+    let group_text: str = bgrun.proto.encode_command(bgrun.proto.Command.RunGroup { jobs })
+    assert group_text == "{\"command\":\"RunGroup\",\"args\":{\"jobs\":[${job_a},${job_b}]}}"
+
+    let request: bgrun.proto.Request = bgrun.proto.Request.new("req-1", bgrun.proto.Command.Status { id: "web" })
+    assert bgrun.proto.encode_request(request) == "{\"id\":\"req-1\",\"command\":\"Status\",\"args\":{\"id\":\"web\"}}"
 }

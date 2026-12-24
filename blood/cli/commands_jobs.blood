@@ -1,0 +1,176 @@
+namespace bgrun.cli
+
+// ---------------------------------------------------------------------------
+// Job lifecycle commands
+// ---------------------------------------------------------------------------
+
+/// `bgrun list`.
+pub fn list_cmd(workspace: Option<str>, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let records: Vec<bgrun.proto.JobRecord> = bgrun.cli.rpc_typed_once(bgrun.proto.Command.List { workspace: workspace.clone() })?
+    records.sort_by { a, b => std.text.cmp(a.started_at, b.started_at) }
+    bgrun.cli.print_jobs(records, json)?
+}
+
+/// `bgrun status`.
+pub fn status_cmd(id: str, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let status: bgrun.proto.JobStatus = bgrun.cli.rpc_typed_once(bgrun.proto.Command.Status { id: id.clone() })?
+    bgrun.cli.print_status(status, json)?
+}
+
+/// `bgrun kill`.
+pub fn kill_cmd(id: Option<str>, workspace: Option<str>, force: bool, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    if id.is_none() && workspace.is_none() {
+        fail bgrun.cli.CliError { message: "either --id or --workspace must be specified" }
+    }
+    let interactive: bool = std.sys.Stdio.is_tty(0)
+    if workspace.is_some() && !force && interactive && !json {
+        if !bgrun.cli.confirm("Kill all jobs in this workspace?")? {
+            bgrun.cli.out_line("Aborted.")?
+            return
+        }
+    }
+    let args: bgrun.proto.KillArgs = bgrun.proto.KillArgs { id: id.clone(), workspace: workspace.clone() }
+    let data: std.json.Value = bgrun.cli.rpc_once(bgrun.proto.Command.Kill(args))?
+    if json {
+        bgrun.cli.out_line(data.encode())?
+    } else {
+        match id {
+            .Some(value) => bgrun.cli.out_line("Killed job ${value}")?,
+            .None => bgrun.cli.out_line("Killed")?,
+        }
+    }
+}
+
+/// `bgrun stop`.
+pub fn stop_cmd(id: str, timeout: str, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let timeout_ms: u64 = bgrun.cli.parse_duration_arg(timeout)?
+    let data: std.json.Value = bgrun.cli.rpc_once(bgrun.proto.Command.Stop { id: id.clone(), timeout_ms })?
+    if json {
+        bgrun.cli.out_line(data.encode())?
+    } else {
+        bgrun.cli.out_line("Stopped job ${id}")?
+    }
+}
+
+/// `bgrun restart`.
+pub fn restart_cmd(id: str, timeout: str, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let timeout_ms: u64 = bgrun.cli.parse_duration_arg(timeout)?
+    let record: bgrun.proto.JobRecord = bgrun.cli.rpc_typed_once(bgrun.proto.Command.Restart { id: id.clone(), timeout_ms })?
+    bgrun.cli.print_job(record, json)?
+}
+
+/// `bgrun wait`.
+pub fn wait_cmd(id: str, timeout: str, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let timeout_ms: u64 = bgrun.cli.parse_duration_arg(timeout)?
+    if !json {
+        std.sys.Stdio.eprintln("Waiting for job ${id} (timeout: ${timeout})...")
+    }
+    let result: bgrun.proto.WaitResult = bgrun.cli.rpc_typed_once(bgrun.proto.Command.Wait { id: id.clone(), timeout_ms })?
+    bgrun.cli.print_wait_result(id, result, json)?
+}
+
+/// Prints a wait outcome in human or JSON form (shared by `wait` and `run --wait`).
+pub fn print_wait_result(id: str, result: bgrun.proto.WaitResult, json: bool) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        bgrun.cli.out_line(std.json.encode(result))?
+        return
+    }
+    if result.ready {
+        bgrun.cli.out_line("Job ${id} is ready (${result.elapsed_ms}ms)")?
+    } else {
+        match result.state {
+            .Some(state) => {
+                let code: str = match result.exit_code {
+                    .Some(c) => ", exit_code=${c}",
+                    .None => "",
+                }
+                bgrun.cli.out_line("Job ${id} reached terminal state ${state}${code} (${result.elapsed_ms}ms)")?
+            }
+            .None => bgrun.cli.out_line("Job ${id} did not become ready within ${result.elapsed_ms}ms")?,
+        }
+    }
+}
+
+/// `bgrun send`.
+pub fn send_cmd(id: str, data: Option<str>, newline: bool, enter: bool, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let payload: str = if enter {
+        match data {
+            .Some(text) => "${text}\n",
+            .None => "\n",
+        }
+    } else if newline {
+        std.sys.Stdio.eprintln("warning: --newline is deprecated, use --enter instead")
+        match data {
+            .Some(text) => "${text}\n",
+            .None => fail bgrun.cli.CliError { message: "send: --newline requires data" },
+        }
+    } else {
+        match data {
+            .Some(text) => text.clone(),
+            .None => fail bgrun.cli.CliError { message: "send: provide data, --enter, or --newline" },
+        }
+    }
+    let value: std.json.Value = bgrun.cli.rpc_once(bgrun.proto.Command.Send { id: id.clone(), data: payload })?
+    if json {
+        bgrun.cli.out_line(value.encode())?
+    } else {
+        bgrun.cli.out_line("Sent stdin to job ${id}")?
+    }
+}
+
+/// `bgrun stats`.
+pub fn stats_cmd(id: str, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let stats: bgrun.proto.ResourceStats = bgrun.cli.rpc_typed_once(bgrun.proto.Command.Stats { id: id.clone() })?
+    bgrun.cli.print_stats(id, stats, json)?
+}
+
+/// `bgrun clean`.
+pub fn clean_cmd(workspace: Option<str>, force: bool, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    if !force && !json {
+        let prompt: str = if workspace.is_some() {
+            "Remove all terminated jobs in this workspace?"
+        } else {
+            "Remove all terminated jobs?"
+        }
+        if !bgrun.cli.confirm(prompt)? {
+            bgrun.cli.out_line("Aborted.")?
+            return
+        }
+    }
+    let result: bgrun.proto.CleanResult = bgrun.cli.rpc_typed_once(bgrun.proto.Command.Clean { workspace: workspace.clone() })?
+    if json {
+        bgrun.cli.out_line(std.json.encode(result))?
+    } else {
+        bgrun.cli.out_line("Removed ${result.removed} terminal job(s).")?
+    }
+}
+
+/// `bgrun run-group`.
+pub fn run_group_cmd(names: Vec<str>, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    if names.is_empty() {
+        fail bgrun.cli.CliError { message: "run-group: at least one job name is required" }
+    }
+    let config: Option<bgrun.core.BgrunToml> = bgrun.cli.load_config()
+    let jobs: Vec<bgrun.proto.RunArgs> = Vec.new()
+    for name in names {
+        let resolved: Option<bgrun.proto.RunArgs> = match config {
+            .Some(cfg) => try {
+                .Some(bgrun.core.resolve_job_args(name, cfg)?)
+            } catch {
+                bgrun.core.ConfigError.JobNotFound { .. } | bgrun.core.ConfigError.ParseError { .. } | bgrun.core.ConfigError.InvalidRestartPolicy { .. } => Option.None,
+            },
+            .None => Option.None,
+        }
+        match resolved {
+            .Some(args) => jobs.push(args),
+            .None => jobs.push(bgrun.proto.RunArgs {
+                cmd: [name.clone()],
+                name: .Some(name.clone()),
+                pty: true,
+                cwd: .Some(bgrun.cli.cwd()),
+            }),
+        }
+    }
+    let records: Vec<bgrun.proto.JobRecord> = bgrun.cli.rpc_typed_once(bgrun.proto.Command.RunGroup { jobs })?
+    bgrun.cli.print_jobs(records, json)?
+}

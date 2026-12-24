@@ -1,0 +1,267 @@
+namespace bgrun.cli
+
+// ---------------------------------------------------------------------------
+// Output shaping
+// ---------------------------------------------------------------------------
+
+/// Enforces the per-tool byte ceiling at a UTF-8 boundary with a marker.
+pub fn apply_text_ceiling(tool_name: str, text: str) -> str {
+    if text.len <= MAX_TOOL_TEXT_BYTES {
+        return text.clone()
+    }
+    bgrun.cli.truncate_tool_text(tool_name, text)
+}
+
+/// Owned-text variant used on the response path; avoids copying responses
+/// that are already within the ceiling.
+pub fn apply_text_ceiling_owned(tool_name: str, move text: str) -> str {
+    if text.len <= MAX_TOOL_TEXT_BYTES {
+        return text
+    }
+    bgrun.cli.apply_text_ceiling(tool_name, text)
+}
+
+priv fn truncate_tool_text(tool_name: str, text: str) -> str {
+    let end: u64 = std.text.floor_char_boundary(text, MAX_TOOL_TEXT_BYTES)
+    let hint: str = if tool_name == "tail" || tool_name == "diff" || tool_name == "screen" {
+        "re-run with fewer `lines` or a filter (`level`, `stream`, `filter_regex`)"
+    } else if tool_name == "list" {
+        "re-run with `verbose: false` (default) or a `workspace` filter"
+    } else {
+        "re-run with narrower arguments"
+    }
+    "${text[0..end]}\n[truncated: response exceeded ${MAX_TOOL_TEXT_BYTES} bytes; ${hint}]"
+}
+
+/// Shortens a command vector to three words with an ellipsis marker.
+pub fn summarize_cmd(move cmd: Option<std.json.Value>) -> std.json.Value {
+    match cmd {
+        .Some(value) => match value {
+            .List { items } => {
+                let words: Vec<str> = Vec.new()
+                for ii in 0..std.buf.len(items) {
+                    match items.get(ii) {
+                        .Str { value } => {
+                            for word in std.text.split_whitespace(value) {
+                                words.push(word.clone())
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+                if words.len() > 3u64 {
+                    .Str { value: "${std.text.join(words.slice(0, 3), " ")} …" }
+                } else {
+                    .Str { value: std.text.join(words, " ") }
+                }
+            }
+            other => other,
+        },
+        .None => std.json.Value.Null,
+    }
+}
+
+/// One trimmed `list` entry.
+pub fn trim_job(job: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new()
+    let values: buf<std.json.Value> = std.buf.new()
+    keys.push("id")
+    values.push(bgrun.cli.value_or_null(job, "id"))
+    keys.push("name")
+    values.push(bgrun.cli.value_or_null(job, "name"))
+    keys.push("state")
+    values.push(bgrun.cli.value_or_null(job, "state"))
+    keys.push("pid")
+    values.push(bgrun.cli.value_or_null(job, "pid"))
+    keys.push("cmd")
+    values.push(bgrun.cli.summarize_cmd(match job.get_view("cmd") {
+        .Some(member) => .Some(member.to_owned()),
+        .None => Option.None,
+    }))
+    keys.push("workspace")
+    values.push(bgrun.cli.value_or_null(job, "workspace"))
+    std.json.Value.Object { keys, values }
+}
+
+/// A member of `value`, or JSON null.
+pub fn value_or_null(value: std.json.Value, key: str) -> std.json.Value {
+    match value.get_view(key) {
+        .Some(member) => member.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+/// Trims a `list` payload to the fields agents usually need.
+pub fn trim_job_list(move data: std.json.Value) -> std.json.Value {
+    match data {
+        .List { items } => {
+            let trimmed: buf<std.json.Value> = std.buf.new()
+            for ji in 0..std.buf.len(items) {
+                trimmed.push(bgrun.cli.trim_job(items.get(ji)))
+            }
+            std.json.Value.List { items: trimmed }
+        }
+        other => other,
+    }
+}
+
+/// Up to three job handles resembling `query`.
+pub fn similar_job_names(query: str, jobs: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match jobs {
+        .List { items } => {
+            let query_lower: str = std.text.lower(query)
+            let exact: Vec<str> = Vec.new()
+            let prefix: Vec<str> = Vec.new()
+            let fuzzy: Vec<str> = Vec.new()
+            for ji in 0..std.buf.len(items) {
+                let job: std.json.Value = items.get(ji)
+                let name: str = bgrun.cli.member_str(job, "name") ?? ""
+                let id: str = bgrun.cli.member_str(job, "id") ?? ""
+                let handle: str = if name.is_empty() {
+                    "id ${bgrun.cli.short_id(id)}"
+                } else {
+                    name.clone()
+                }
+                if std.text.contains(std.text.lower(name), query_lower) {
+                    exact.push(handle)
+                } else if std.text.starts_with(id, query) {
+                    prefix.push(handle)
+                } else if !name.is_empty() {
+                    let name_lower: str = std.text.lower(name)
+                    let mut_chars_ok: bool = true
+                    for c in query_lower.chars() {
+                        if !std.text.contains(name_lower, std.text.from_scalar(c)) {
+                            mut_chars_ok = false
+                        }
+                    }
+                    if mut_chars_ok {
+                        fuzzy.push(handle)
+                    }
+                }
+            }
+            for group in [exact, prefix, fuzzy] {
+                for handle in group {
+                    if out.len() < 3u64 {
+                        out.push(handle.clone())
+                    }
+                }
+            }
+        }
+        _ => (),
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Execution
+// ---------------------------------------------------------------------------
+
+/// Runs one tool against the daemon, shaping the result for token efficiency.
+pub fn execute_tool(name: str, command: bgrun.proto.Command, arguments: std.json.Value) -> ToolOutcome needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let client: DaemonClient = try {
+        bgrun.cli.connect_daemon()?
+    } catch {
+        bgrun.cli.CliError { message } => return bgrun.cli.ToolOutcome.error("daemon unavailable: ${message}"),
+        std.sys.IoError { kind, path } => return bgrun.cli.ToolOutcome.error("daemon unavailable: ${bgrun.cli.io_kind_text(kind)}: ${path}"),
+    }
+    let outcome: bgrun.cli.ToolOutcome = bgrun.cli.execute_with_client(mut client, name, command, arguments)
+    bgrun.cli.shutdown(mut client)
+    outcome
+}
+
+/// The body of `execute_tool` once a client exists. Early returns are fine:
+/// the caller always closes the client afterwards.
+pub fn execute_with_client(mut client: DaemonClient, name: str, command: bgrun.proto.Command, arguments: std.json.Value) -> ToolOutcome needs { std.sys.Net, std.sys.Random } {
+    let query_id: Option<str> = bgrun.cli.command_job_id(command)
+    let data: std.json.Value = try {
+        bgrun.cli.rpc(mut client, command)?
+    } catch {
+        bgrun.cli.CliError { message } => return bgrun.cli.ToolOutcome.error(bgrun.cli.suggest_similar_jobs(mut client, message, query_id)),
+        std.sys.IoError { .. } => return bgrun.cli.ToolOutcome.error("daemon request failed: I/O error"),
+        std.json.Bad { .. } => return bgrun.cli.ToolOutcome.error("daemon request failed: invalid JSON response"),
+        std.Malformed { .. } => return bgrun.cli.ToolOutcome.error("daemon request failed: malformed response"),
+        std.os.Errno { .. } => return bgrun.cli.ToolOutcome.error("daemon request failed: could not create request id"),
+    }
+
+    let shaped: std.json.Value = data
+    if name == "run" && bgrun.cli.member_bool(arguments, "wait", false) {
+        let id: Option<str> = bgrun.cli.member_str(shaped, "id")
+        match id {
+            .Some(job_id) => {
+                let timeout_ms: u64 = bgrun.cli.member_u64(arguments, "wait_timeout_ms", 60000) ?? 60000u64
+                let waited: std.json.Value = try {
+                    bgrun.cli.rpc(mut client, bgrun.proto.Command.Wait { id: job_id.clone(), timeout_ms })?
+                } catch {
+                    bgrun.cli.CliError { message } => return bgrun.cli.ToolOutcome.error("started job ${job_id}, but waiting failed: ${message}"),
+                    std.sys.IoError { .. } => return bgrun.cli.ToolOutcome.error("started job ${job_id}, but waiting failed: I/O error"),
+                    std.json.Bad { .. } => return bgrun.cli.ToolOutcome.error("started job ${job_id}, but waiting failed: invalid JSON"),
+                    std.Malformed { .. } => return bgrun.cli.ToolOutcome.error("started job ${job_id}, but waiting failed: malformed response"),
+                    std.os.Errno { .. } => return bgrun.cli.ToolOutcome.error("started job ${job_id}, but waiting failed: request id"),
+                }
+                let combined_keys: buf<str> = std.buf.new()
+                let combined_values: buf<std.json.Value> = std.buf.new()
+                combined_keys.push("run")
+                combined_values.push(shaped)
+                combined_keys.push("wait")
+                combined_values.push(waited)
+                shaped = std.json.Value.Object { keys: combined_keys, values: combined_values }
+            }
+            .None => return bgrun.cli.ToolOutcome.error("started job, but the daemon returned no job id to wait on"),
+        }
+    }
+
+    if name == "list" && !bgrun.cli.member_bool(arguments, "verbose", false) {
+        shaped = bgrun.cli.trim_job_list(shaped)
+    }
+
+    let text: str = shaped.encode()
+    bgrun.cli.ToolOutcome.success(bgrun.cli.apply_text_ceiling_owned(name, text))
+}
+
+/// Adds near-match suggestions to a "job not found" message.
+pub fn suggest_similar_jobs(mut client: DaemonClient, message: str, query_id: Option<str>) -> str needs { std.sys.Net, std.sys.Random } {
+    let query: str = match query_id {
+        .Some(value) => value,
+        .None => return message.clone(),
+    }
+    if query.is_empty() || !std.text.contains(message, "job not found") {
+        return message.clone()
+    }
+    let jobs: std.json.Value = try {
+        bgrun.cli.rpc(mut client, bgrun.proto.Command.List { workspace: Option.None })?
+    } catch {
+        bgrun.cli.CliError { .. } => return message.clone(),
+        std.sys.IoError { .. } => return message.clone(),
+        std.json.Bad { .. } => return message.clone(),
+        std.Malformed { .. } => return message.clone(),
+        std.os.Errno { .. } => return message.clone(),
+    }
+    let suggestions: Vec<str> = bgrun.cli.similar_job_names(query, jobs)
+    if suggestions.is_empty() {
+        message.clone()
+    } else {
+        "${message}; did you mean: ${std.text.join(suggestions, ", ")}"
+    }
+}
+
+/// The value of a tool outcome as MCP content blocks.
+pub fn tool_outcome_value(move outcome: bgrun.cli.ToolOutcome) -> std.json.Value {
+    let block_keys: buf<str> = std.buf.new()
+    let block_values: buf<std.json.Value> = std.buf.new()
+    block_keys.push("type")
+    block_values.push(std.json.Value.Str { value: "text" })
+    block_keys.push("text")
+    block_values.push(std.json.Value.Str { value: outcome.text })
+    let blocks: buf<std.json.Value> = std.buf.new()
+    blocks.push(std.json.Value.Object { keys: block_keys, values: block_values })
+    let out_keys: buf<str> = std.buf.new()
+    let out_values: buf<std.json.Value> = std.buf.new()
+    out_keys.push("content")
+    out_values.push(std.json.Value.List { items: blocks })
+    if outcome.is_error {
+        out_keys.push("isError")
+        out_values.push(std.json.Value.Bool { value: true })
+    }
+    std.json.Value.Object { keys: out_keys, values: out_values }
+}
