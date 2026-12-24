@@ -7,7 +7,7 @@ All commands run from `blood/` with `blood` on `PATH`
 
 ```sh
 blood check                     # type/effect check
-blood test                      # 276 tests
+blood test                      # 291 tests
 blood test -k "run args"         # filter by substring
 blood test --list               # list matching tests
 blood test -k "mcp" --show-output --trace

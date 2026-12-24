@@ -107,7 +107,7 @@ packages pinned by `package.lock`.
 ```sh
 ./build.sh          # check + test + build both binaries
 blood check
-blood test          # 280 tests
+blood test          # 291 tests
 blood lint
 ```
 
