@@ -1,0 +1,110 @@
+namespace bgrun.tui
+
+// Theme table tests: the Rust reference's 30 entries, unique labels and
+// slugs, exact palette values, and role resolution.
+
+test "theme labels are unique and complete" {
+    assert THEME_COUNT == 30u64
+    for i in 0..THEME_COUNT {
+        let kind: ThemeKind = match ThemeKind.from_index(i) {
+            .Some(k) => k,
+            .None => return,
+        }
+        assert ThemeKind.index(kind) == i
+        for j in 0..i {
+            let other: ThemeKind = match ThemeKind.from_index(j) {
+                .Some(o) => o,
+                .None => return,
+            }
+            assert ThemeKind.label(kind) != ThemeKind.label(other)
+            assert ThemeKind.slug(kind) != ThemeKind.slug(other)
+        }
+    }
+}
+
+test "theme order matches the Rust ThemeKind::ALL" {
+    assert ThemeKind.from_index(0u64) is .Some(.Terminal)
+    assert ThemeKind.from_index(1u64) is .Some(.Dark)
+    assert ThemeKind.from_index(2u64) is .Some(.HighContrast)
+    assert ThemeKind.from_index(3u64) is .Some(.CatppuccinMocha)
+    assert ThemeKind.from_index(29u64) is .Some(.Synthwave84)
+    assert ThemeKind.from_index(30u64) is .None
+    assert ThemeKind.label(.CatppuccinFrappe) == "Catppuccin Frappé"
+    assert ThemeKind.label(.RosePine) == "Rosé Pine"
+    assert ThemeKind.label(.Synthwave84) == "Synthwave '84"
+}
+
+test "dark palette matches the Rust reference exactly" {
+    let p: Palette = Palette.of(.Dark)
+    assert p.bg == terminal.hex_color(0x0C0D10)
+    assert p.popup_bg == terminal.hex_color(0x13161D)
+    assert p.border == terminal.hex_color(0x303646)
+    assert p.fg == terminal.hex_color(0xE6E8EC)
+    assert p.fg_muted == terminal.hex_color(0x7A8291)
+    assert p.fg_subtle == terminal.hex_color(0x4B5260)
+    assert p.accent == terminal.hex_color(0x5FD7FF)
+    assert p.ok == terminal.hex_color(0x4ADE80)
+    assert p.warn == terminal.hex_color(0xFACC15)
+    assert p.err == terminal.hex_color(0xF87171)
+    assert p.selection_bg == terminal.hex_color(0x292E42)
+    assert p.selection_fg == terminal.hex_color(0xE6E8EC)
+}
+
+test "terminal theme keeps the terminal's colors" {
+    let p: Palette = Palette.of(.Terminal)
+    assert p.bg is terminal.Color.Default
+    assert p.fg is terminal.Color.Default
+    assert p.accent == terminal.ansi(6u8)
+    let t: Theme = Theme.new(.Terminal)
+    assert terminal.attr_has(t.selection.attr, terminal.ATTR_REVERSE)
+    assert terminal.attr_has(t.selection.attr, terminal.ATTR_BOLD)
+}
+
+test "theme roles resolve from the palette" {
+    let t: Theme = Theme.new(.Dark)
+    assert t.border_focus == t.accent
+    assert t.selection.bg == terminal.hex_color(0x292E42)
+    assert t.selection.fg == terminal.hex_color(0xE6E8EC)
+    assert terminal.attr_has(t.selection.attr, terminal.ATTR_BOLD)
+    let base: terminal.Style = Theme.base_style(t)
+    assert base.fg == t.fg && base.bg == t.bg
+}
+
+test "from_slug accepts every name and the catppuccin alias" {
+    for i in 0..THEME_COUNT {
+        let kind: ThemeKind = match ThemeKind.from_index(i) {
+            .Some(k) => k,
+            .None => return,
+        }
+        match ThemeKind.from_slug(ThemeKind.slug(kind)) {
+            .Some(back) => assert back == kind,
+            .None => assert false,
+        }
+    }
+    assert ThemeKind.from_slug("catppuccin") is .Some(.CatppuccinMocha)
+    assert ThemeKind.from_slug("  DARK ") is .Some(.Dark)
+    assert ThemeKind.from_slug("no-such-theme") is .None
+}
+
+test "next wraps in both directions" {
+    assert ThemeKind.next(.Terminal, true) is .Dark
+    assert ThemeKind.next(.Terminal, false) is .Synthwave84
+    assert ThemeKind.next(.Synthwave84, true) is .Terminal
+}
+
+test "light themes are flagged for the tui base" {
+    assert ThemeKind.is_light(.CatppuccinLatte)
+    assert ThemeKind.is_light(.GithubLight)
+    assert !ThemeKind.is_light(.Dark)
+    assert !ThemeKind.is_light(.Terminal)
+}
+
+test "to_tui carries bgrun's roles" {
+    let depth: terminal.ColorDepth = terminal.ColorDepth.Truecolor
+    let theme: tui.Theme = Theme.to_tui(.Dark, depth)
+    assert theme.depth is .Truecolor
+    assert theme.base == tui.Color.hex(0x0C0D10)
+    assert theme.overlay == tui.Color.hex(0x13161D)
+    assert theme.accent.foreground == tui.Color.hex(0x5FD7FF)
+    assert theme.border_focus == tui.Color.hex(0x5FD7FF)
+}

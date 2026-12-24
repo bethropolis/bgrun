@@ -1,0 +1,589 @@
+namespace bgrun.tui
+
+/// What the keyboard is addressing, mirroring the Rust `Mode`.
+@derive(Copy)
+pub enum Mode {
+    /// Navigate the rail, view the stage, use single-key shortcuts.
+    Normal,
+    /// Keystrokes go to the selected job's PTY stdin.
+    PtyType { ctrl_p_pending: bool },
+    /// Fuzzy command palette.
+    Palette,
+    /// Single-line prompt overlay.
+    Prompt { kind: PromptKind },
+    /// Read-only modal overlay.
+    Overlay { kind: OverlayKind },
+}
+
+/// The prompt currently collecting input.
+@derive(std.Eq, std.Show, Copy)
+pub enum PromptKind {
+    NewJob,
+    ExportPath,
+    WorkspaceFilter,
+    LogSearch,
+}
+
+/// The modal overlay currently shown.
+@derive(std.Eq, std.Show, Copy)
+pub enum OverlayKind {
+    Digest,
+    LogsDiff,
+    Inspect,
+    Help,
+    Settings,
+}
+
+/// One entry of the command palette.
+@derive(std.Eq, std.Show, Copy)
+pub enum PaletteAction {
+    ViewDigest,
+    SearchLogs,
+    InspectJob,
+    ExportLog,
+    NewJob,
+    FilterWorkspace,
+    RestartJob,
+    StopJob,
+    KillJob,
+    CleanTerminated,
+    ToggleSidebar,
+    Settings,
+}
+
+/// A labelled palette action.
+pub struct PaletteEntry {
+    pub label: str,
+    pub action: PaletteAction,
+}
+
+/// Every palette action, in display order (the Rust `PALETTE_ITEMS`).
+pub fn palette_items() -> Vec<PaletteEntry> {
+    let items: Vec<PaletteEntry> = Vec.with_capacity<PaletteEntry>(12u64)
+    items.push(PaletteEntry { label: "View digest", action: .ViewDigest })
+    items.push(PaletteEntry { label: "Search logs", action: .SearchLogs })
+    items.push(PaletteEntry { label: "Inspect job", action: .InspectJob })
+    items.push(PaletteEntry { label: "Export log", action: .ExportLog })
+    items.push(PaletteEntry { label: "New job", action: .NewJob })
+    items.push(PaletteEntry { label: "Filter workspace", action: .FilterWorkspace })
+    items.push(PaletteEntry { label: "Restart job", action: .RestartJob })
+    items.push(PaletteEntry { label: "Stop job", action: .StopJob })
+    items.push(PaletteEntry { label: "Kill job", action: .KillJob })
+    items.push(PaletteEntry { label: "Clean terminated", action: .CleanTerminated })
+    items.push(PaletteEntry { label: "Toggle sidebar", action: .ToggleSidebar })
+    items.push(PaletteEntry { label: "Settings", action: .Settings })
+    items
+}
+
+/// The shortest unique-looking id prefix shown in the rail and headers.
+pub fn short_id(id: str) -> str {
+    if id.len() > 8u64 {
+        id[0u64..8u64].clone()
+    } else {
+        id.clone()
+    }
+}
+
+/// The rail tag for a job: allocated port, restart marker, or pipe mode.
+pub fn compact_tag(job: bgrun.proto.JobRecord) -> Option<str> {
+    match job.allocated_port {
+        .Some(port) => return .Some(":${port}"),
+        .None => (),
+    }
+    match job.restart {
+        .Some(_) => {
+            return .Some(match job.max_retries {
+                .Some(retries) => "↻${retries}",
+                .None => "↻",
+            })
+        }
+        .None => (),
+    }
+    if !job.pty {
+        return .Some("pipe")
+    }
+    .None
+}
+
+/// The rail/header display name: the job name, or a short id.
+pub fn job_label(job: bgrun.proto.JobRecord) -> str {
+    match job.name {
+        .Some(name) => name.clone(),
+        .None => short_id(job.id),
+    }
+}
+
+/// Everything the UI owns, mirroring the Rust `App` (minus the ratatui widgets).
+pub struct App {
+    pub settings: TuiSettings,
+    pub mode: Mode = Mode.Normal,
+    pub show_rail: bool = true,
+    pub jobs: Vec<bgrun.proto.JobRecord> = Vec.new(),
+    pub selected: Option<str> = Option.None,
+    pub selected_stats: Option<bgrun.proto.ResourceStats> = Option.None,
+    pub workspace_filter: Option<str> = Option.None,
+    pub rail_offset: u64 = 0u64,
+    pub palette_input: tui.TextInputState,
+    pub palette_index: u64 = 0u64,
+    pub prompt_input: tui.TextInputState,
+    pub prompt_kind: PromptKind = PromptKind.NewJob,
+    pub overlay: OverlayKind = OverlayKind.Help,
+    pub settings_index: u64 = 0u64,
+    pub settings_label: str = "",
+    pub palette_caret_col: u32 = 0u32,
+    pub prompt_caret_col: u32 = 0u32,
+    pub vt: VtPane,
+    pub stage_cols: u16 = 80u16,
+    pub stage_rows: u16 = 24u16,
+    pub term_cols: u16 = 80u16,
+    pub term_rows: u16 = 24u16,
+    pub log_lines: Vec<str> = Vec.new(),
+    pub log_scroll: u64 = 0u64,
+    pub log_filter: str = "",
+    pub digest: Option<bgrun.proto.LogDigest> = Option.None,
+    pub toast: str = "",
+    pub toast_at: u64 = 0u64,
+    pub daemon_idle: bool = false,
+    pub should_quit: bool = false,
+    pub dirty: bool = true,
+    /// Which job the viewport stream is for, and whether it is a raw PTY attach.
+    pub stream_id: Option<str> = Option.None,
+    pub stream_pty: bool = false,
+    /// The stage size last sent to the daemon with ResizePty.
+    pub pty_cols: u16 = 0u16,
+    pub pty_rows: u16 = 0u16,
+    /// Monotonic counter for request ids and forks.
+    pub counter: u64 = 0u64,
+}
+
+/// A fresh app with default settings (tests and `App.new` callers).
+pub fn App.default() -> App {
+    App.new(TuiSettings {}, 24u16, 80u16)
+}
+
+/// A fresh app sized to the terminal.
+pub fn App.new(settings: TuiSettings, rows: u16, cols: u16) -> App {
+    App {
+        settings,
+        vt: VtPane.new(rows.to_u64(), cols.to_u64()),
+        stage_cols: cols,
+        stage_rows: rows,
+        term_cols: cols,
+        term_rows: rows,
+        palette_input: tui.TextInputState.single_line(),
+        prompt_input: tui.TextInputState.single_line(),
+    }
+}
+
+/// Index of the selected job in `jobs`, if it is still listed.
+pub fn App.selected_index(a: App) -> Option<u64> {
+    match a.selected {
+        .Some(id) => {
+            for i in 0..a.jobs.len() {
+                if a.jobs[i].id == id {
+                    return .Some(i)
+                }
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+/// An owned copy of the selected job record.
+pub fn App.selected_job(a: App) -> Option<bgrun.proto.JobRecord> {
+    match App.selected_index(a) {
+        .Some(i) => try {
+            .Some(std.Vec.get(a.jobs, i)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// The selected job's id, copied.
+pub fn App.selected_id(a: App) -> Option<str> {
+    match a.selected {
+        .Some(id) => .Some(id.clone()),
+        .None => .None,
+    }
+}
+
+/// The first job's id, for a fresh selection.
+pub fn App.first_id(a: App) -> Option<str> {
+    if a.jobs.len() == 0u64 {
+        return .None
+    }
+    .Some(a.jobs[0u64].id.clone())
+}
+
+/// Whether `id` is in the current job list.
+pub fn App.has_job(a: App, id: str) -> bool {
+    for i in 0..a.jobs.len() {
+        if a.jobs[i].id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Selects `id` (or clears the selection) and resets the per-job view state.
+pub fn App.set_selected(mut a: App, id: Option<str>) {
+    a.selected = id.clone()
+    a.selected_stats = Option.None
+    a.log_scroll = 0u64
+    a.dirty = true
+}
+
+/// Selects the job at `index`, clamped to the list.
+pub fn App.select_index(mut a: App, index: u64) {
+    if a.jobs.len() == 0u64 {
+        return
+    }
+    let at: u64 = if index >= a.jobs.len() { a.jobs.len() - 1u64 } else { index }
+    a.set_selected(.Some(a.jobs[at].id.clone()))
+}
+
+/// Selects the next job, wrapping.
+pub fn App.select_next(mut a: App) {
+    if a.jobs.len() == 0u64 {
+        return
+    }
+    let at: u64 = match App.selected_index(a) {
+        .Some(i) => (i + 1u64) % a.jobs.len(),
+        .None => 0u64,
+    }
+    a.select_index(at)
+}
+
+/// Selects the previous job, wrapping.
+pub fn App.select_previous(mut a: App) {
+    if a.jobs.len() == 0u64 {
+        return
+    }
+    let at: u64 = match App.selected_index(a) {
+        .Some(i) => (i + a.jobs.len() - 1u64) % a.jobs.len(),
+        .None => a.jobs.len() - 1u64,
+    }
+    a.select_index(at)
+}
+
+/// Scrolls the rail just enough to keep the selection visible.
+pub fn App.ensure_rail_visible(mut a: App, height: u64) {
+    if height == 0u64 {
+        return
+    }
+    let at: u64 = match App.selected_index(a) {
+        .Some(i) => i,
+        .None => 0u64,
+    }
+    if at < a.rail_offset {
+        a.rail_offset = at
+    } else if at >= a.rail_offset + height {
+        a.rail_offset = at - height + 1u64
+    }
+}
+
+/// Whether the selection is a live PTY job (so typing makes sense).
+pub fn App.selected_is_alive_pty(a: App) -> bool {
+    match App.selected_job(a) {
+        .Some(job) => job.pty && bgrun.proto.JobState.is_alive(job.state),
+        .None => false,
+    }
+}
+
+/// The viewport stream the selection wants: raw PTY while alive, logs otherwise.
+pub fn App.stream_kind(a: App) -> Option<StreamKind> {
+    match App.selected_job(a) {
+        .Some(job) => {
+            if job.pty && bgrun.proto.JobState.is_alive(job.state) {
+                .Some(StreamKind.Pty)
+            } else {
+                .Some(StreamKind.Logs)
+            }
+        }
+        .None => Option.None,
+    }
+}
+
+/// Records a new terminal size and resizes the embedded terminal.
+pub fn App.term_resized(mut a: App, cols: u16, rows: u16) {
+    a.term_cols = cols
+    a.term_rows = rows
+    a.dirty = true
+}
+
+/// Resizes the embedded terminal to the stage interior (at least 2x2).
+pub fn App.set_stage_size(mut a: App, cols: u16, rows: u16) {
+    let c: u16 = if cols < 2u16 { 2u16 } else { cols }
+    let r: u16 = if rows < 2u16 { 2u16 } else { rows }
+    if c == a.stage_cols && r == a.stage_rows {
+        return
+    }
+    a.stage_cols = c
+    a.stage_rows = r
+    a.vt.resize(r.to_u64(), c.to_u64())
+    a.vt.snap()
+    a.dirty = true
+}
+
+/// Clears the stage terminal (new selection or stream).
+pub fn App.clear_stage(mut a: App) {
+    a.vt = VtPane.new(a.stage_rows.to_u64(), a.stage_cols.to_u64())
+    a.pty_cols = 0u16
+    a.pty_rows = 0u16
+    a.dirty = true
+}
+
+/// Feeds raw bytes into the stage terminal.
+pub fn App.feed_stage(mut a: App, bytes: [u8]) {
+    a.vt.feed(bytes)
+    a.vt.snap()
+    a.dirty = true
+}
+
+/// Scrolls the stage scrollback by `delta` positive rows (up into history).
+pub fn App.scroll_stage(mut a: App, delta: i64) {
+    a.vt.term.scroll(vt.ScrollTarget.Delta(delta))
+    a.vt.snap()
+    a.dirty = true
+}
+
+/// Clamps the log overlay offset against its content and viewport.
+pub fn App.clamp_log_scroll(mut a: App, viewport: u64) {
+    let max: u64 = if a.log_lines.len() > viewport {
+        a.log_lines.len() - viewport
+    } else {
+        0u64
+    }
+    if a.log_scroll > max {
+        a.log_scroll = max
+    }
+}
+
+/// Scrolls the log overlay by `delta` rows.
+pub fn App.scroll_logs(mut a: App, delta: i64) {
+    if delta >= 0i64 {
+        a.log_scroll = a.log_scroll.saturating_add(delta.to_u64())
+    } else {
+        a.log_scroll = a.log_scroll.saturating_sub((0i64 - delta).to_u64())
+    }
+}
+
+/// Shows a transient footer message.
+pub fn App.set_toast(mut a: App, message: str, now: u64) {
+    a.toast = message.clone()
+    a.toast_at = now
+    a.dirty = true
+}
+
+/// Drops a toast older than four seconds.
+pub fn App.expire_toast(mut a: App, now: u64) {
+    if a.toast.len() == 0u64 {
+        return
+    }
+    if now > a.toast_at + 4_000_000_000u64 {
+        a.toast = ""
+        a.dirty = true
+    }
+}
+
+/// The fuzzy-filtered palette entries for the current palette input.
+pub fn App.palette_hits(a: App) -> Vec<PaletteEntry> {
+    let all: Vec<PaletteEntry> = palette_items()
+    let query: str = a.palette_input.text().trim()
+    let hits: Vec<PaletteEntry> = Vec.with_capacity<PaletteEntry>(all.len())
+    for i in 0..all.len() {
+        let entry: PaletteEntry = all[i]
+        let keep: bool = if query.len() == 0u64 {
+            true
+        } else {
+            tui.fuzzy_score(std.text.ascii_lower_str(query), std.text.ascii_lower_str(entry.label)) is .Some(_)
+        }
+        if keep {
+            hits.push(PaletteEntry { label: entry.label.clone(), action: entry.action })
+        }
+    }
+    hits
+}
+
+/// Clamps the palette cursor into the filtered list.
+pub fn App.clamp_palette(mut a: App) {
+    let count: u64 = App.palette_hits(a).len()
+    if count == 0u64 {
+        a.palette_index = 0u64
+    } else if a.palette_index >= count {
+        a.palette_index = count - 1u64
+    }
+}
+
+/// The action under the palette cursor.
+pub fn App.palette_action(a: App) -> Option<PaletteAction> {
+    let hits: Vec<PaletteEntry> = App.palette_hits(a)
+    if a.palette_index >= hits.len() {
+        return Option.None
+    }
+    Option.Some(hits[a.palette_index].action)
+}
+
+/// Moves the palette cursor, clamping at both ends (Rust `move_list_selection`).
+pub fn move_index(index: u64, delta: i64, len: u64) -> u64 {
+    if len == 0u64 {
+        return 0u64
+    }
+    let next: i64 = index.to_i64().saturating_add(delta)
+    if next < 0i64 {
+        return 0u64
+    }
+    let n: u64 = next.to_u64()
+    if n >= len {
+        len - 1u64
+    } else {
+        n
+    }
+}
+
+/// Moves the palette cursor by `delta`.
+pub fn App.palette_move(mut a: App, delta: i64) {
+    let count: u64 = App.palette_hits(a).len()
+    a.palette_index = move_index(a.palette_index, delta, count)
+}
+
+/// Opens the palette with a clean query.
+pub fn App.open_palette(mut a: App) {
+    a.mode = Mode.Palette
+    a.palette_input.clear()
+    a.palette_index = 0u64
+    a.dirty = true
+}
+
+/// Opens the settings overlay on its first row.
+pub fn App.open_settings(mut a: App) {
+    a.mode = Mode.Overlay { kind: OverlayKind.Settings }
+    a.settings_index = 0u64
+    a.dirty = true
+}
+
+/// Opens a prompt with a clean input.
+pub fn App.open_prompt(mut a: App, kind: PromptKind) {
+    a.mode = Mode.Prompt { kind }
+    a.prompt_input.clear()
+    a.prompt_kind = kind
+    a.dirty = true
+}
+
+/// Opens a read-only overlay.
+pub fn App.open_overlay(mut a: App, kind: OverlayKind) {
+    a.mode = Mode.Overlay { kind }
+    a.overlay = kind
+    a.dirty = true
+}
+
+/// Returns to Normal mode.
+pub fn App.close_modal(mut a: App) {
+    a.mode = Mode.Normal
+    a.dirty = true
+}
+
+/// Moves the settings cursor.
+pub fn App.settings_move(mut a: App, delta: i64) {
+    a.settings_index = move_index(a.settings_index, delta, SETTINGS_ROW_COUNT)
+}
+
+/// Cycles the settings row under the cursor.
+pub fn App.settings_cycle(mut a: App, forwards: bool) {
+    match SettingsRow.from_index(a.settings_index) {
+        .Some(row) => {
+            a.settings.cycle(row, forwards)
+            a.dirty = true
+        }
+        .None => (),
+    }
+}
+
+/// Applies one background event. The caller syncs streams and the poller
+/// afterwards, comparing the selection with what it was.
+pub fn App.apply_daemon_event(mut a: App, ev: DaemonEvent, now: u64) {
+    match ev {
+        .JobsUpdated(jobs) => {
+            a.daemon_idle = false
+            a.jobs = jobs.clone()
+            let keep: bool = match a.selected {
+                .Some(id) => App.has_job(a, id),
+                .None => false,
+            }
+            if !keep {
+                let first: Option<str> = App.first_id(a)
+                a.set_selected(first)
+            }
+            a.dirty = true
+        },
+        .StatsUpdated { id, stats } => {
+            let mine: bool = match a.selected {
+                .Some(sel) => sel == id,
+                .None => false,
+            }
+            if mine {
+                a.selected_stats = .Some(stats)
+                a.dirty = true
+            }
+        },
+        .Bytes { id, bytes } => {
+            let mine: bool = match a.selected {
+                .Some(sel) => sel == id,
+                .None => false,
+            }
+            if mine {
+                a.feed_stage(bytes.view_of())
+            }
+        },
+        .StreamClosed { id } => {
+            let mine: bool = match a.selected {
+                .Some(sel) => sel == id,
+                .None => false,
+            }
+            // Keep `stream_id`: the stream ended, and syncing must not reopen it until the
+            // selection or the job's stream kind changes.
+            if mine && a.mode is Mode.PtyType { .. } {
+                let name: str = match App.selected_job(a) {
+                    .Some(job) => job_label(job),
+                    .None => id.clone(),
+                }
+                a.mode = Mode.Normal
+                a.set_toast("${name} exited", now)
+            }
+        },
+        .DigestLoaded(digest) => a.digest = .Some(digest.clone()),
+        .LogsLoaded(lines) => {
+            if a.log_filter.len() == 0u64 {
+                a.log_lines = lines.clone()
+            } else {
+                let needle: str = std.text.ascii_lower_str(a.log_filter)
+                let kept: Vec<str> = Vec.with_capacity<str>(lines.len())
+                for i in 0..lines.len() {
+                    let lowered: str = std.text.ascii_lower_str(lines[i].clone())
+                    if std.text.contains(lowered, needle) {
+                        kept.push(lines[i].clone())
+                    }
+                }
+                a.log_lines = kept
+            }
+            a.log_scroll = 0u64
+            a.dirty = true
+        },
+        .RunStarted(record) => {
+            let id: str = record.id.clone()
+            let name: str = job_label(record)
+            a.set_selected(.Some(id))
+            a.set_toast("started ${name}", now)
+        },
+        .Toast(message) => a.set_toast(message, now),
+        .DaemonIdle => {
+            a.daemon_idle = true
+            a.dirty = true
+        },
+        .Error(message) => a.set_toast(message, now),
+        .Noop => (),
+    }
+}

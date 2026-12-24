@@ -1,0 +1,831 @@
+namespace bgrun.tui
+
+/// Daemon paths, the NDJSON Unix-socket client, and the background tasks that
+/// keep the UI thread free: a poller (List + Stats), an executor (one-shot
+/// commands) and a stream supervisor (PTY attach / log follow for the
+/// selected job).
+pub const SOCKET_FILE: str = "daemon.sock"
+
+/// Effective user id as text, for the `/tmp` fallback directory.
+pub fn euid_text() -> str {
+    let uid: u32 = std.os.current_euid() ?? 0u32
+    "${uid}"
+}
+
+/// The bgrun data directory: `$XDG_DATA_HOME/bgrun` when absolute, else
+/// `$HOME/.local/share/bgrun`, else `/tmp/bgrun-<euid>`.
+pub fn state_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(dir) => {
+            if dir.len() > 0u64 && dir.starts_with("/") {
+                return std.path.join(dir, "bgrun")
+            }
+        }
+        .None => (),
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(home) => {
+            if home.len() > 0u64 {
+                return std.path.join(std.path.join(home, ".local/share"), "bgrun")
+            }
+        }
+        .None => (),
+    }
+    std.path.join("/tmp", "bgrun-${euid_text()}")
+}
+
+/// The daemon socket: `$XDG_RUNTIME_DIR/bgrun/daemon.sock` when the runtime
+/// directory is nonempty, else `/tmp/bgrun-<euid>/daemon.sock`.
+pub fn socket_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(dir) => {
+            if dir.len() > 0u64 {
+                return std.path.join(std.path.join(dir, "bgrun"), SOCKET_FILE)
+            }
+        }
+        .None => (),
+    }
+    std.path.join("/tmp", "bgrun-${euid_text()}/${SOCKET_FILE}")
+}
+
+/// A request id unique enough within one process: tag, counter and clock.
+pub fn request_id(tag: str, counter: u64, now: u64) -> str {
+    "${tag}-${counter}-${now}"
+}
+
+// ── errors ───────────────────────────────────────────────────────────────────
+
+/// Why a daemon exchange did not produce usable data.
+pub enum RpcError {
+    /// The Unix socket could not be reached.
+    Connect { path: str },
+    /// Bytes could not be sent or received.
+    Io { path: str },
+    /// The reply was not the JSON we expected.
+    Decode { message: str },
+    /// The daemon answered `ok: false`.
+    Daemon { message: str },
+}
+
+/// Human-readable text for `err`.
+pub fn RpcError.message(err: RpcError) -> str {
+    match err {
+        .Connect { path } => "cannot reach daemon at ${path}",
+        .Io { path } => "daemon I/O failed (${path})",
+        .Decode { message } => "unexpected daemon reply: ${message}",
+        .Daemon { message } => message.clone(),
+    }
+}
+
+// ── NDJSON over a Unix socket ────────────────────────────────────────────────
+
+/// Splits an appended byte buffer into `\n`-terminated lines without losing
+/// bytes between reads. Used for NDJSON streams (never for raw PTY bytes).
+pub struct LineReader {
+    buf: std.bytes.Bytes,
+    start: u64 = 0u64,
+}
+
+/// An empty line reader.
+pub fn LineReader.new() -> LineReader {
+    LineReader { buf: std.bytes.Bytes.new(), start: 0u64 }
+}
+
+/// Appends `bytes` (already received) to the pending buffer.
+pub fn LineReader.feed(mut r: LineReader, bytes: [u8]) {
+    r.buf.push_bytes(bytes)
+}
+
+/// Takes the next complete line from the buffer, or `.None` when no newline
+/// is pending. A trailing partial line stays buffered.
+pub fn LineReader.take_line(mut r: LineReader) -> Option<str> {
+    let bytes: [u8] = r.buf.view_of()
+    let total: u64 = bytes.len()
+    let i: u64 = r.start
+    while i < total {
+        if bytes[i] == 10u8 {
+            let line: str = std.text.from_utf8_lossy(bytes[r.start..i])
+            r.start = i + 1u64
+            if r.start >= total {
+                r.buf.clear()
+                r.start = 0u64
+            }
+            return .Some(line)
+        }
+        i += 1u64
+    }
+    // Keep a long unterminated line from growing the buffer forever.
+    if r.start > 65536u64 {
+        let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+        rest.push_bytes(bytes[r.start..])
+        r.buf = rest
+        r.start = 0u64
+    }
+    .None
+}
+
+/// Whether the reader holds bytes that have not formed a line yet.
+pub fn LineReader.pending(r: LineReader) -> u64 {
+    r.buf.len() - r.start
+}
+
+/// Reads until one more line is available (blocking on `fd`), or `.None` at
+/// EOF. A final unterminated line is returned once.
+pub fn LineReader.next(mut r: LineReader, fd: std.os.Fd) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        match r.take_line() {
+            .Some(line) => return .Some(line),
+            .None => (),
+        }
+        let n: u64 = std.sys.Net.recv(fd, mut r.buf)?
+        if n == 0u64 {
+            if r.pending() > 0u64 {
+                let bytes: [u8] = r.buf.view_of()
+                let line: str = std.text.from_utf8_lossy(bytes[r.start..])
+                r.buf.clear()
+                r.start = 0u64
+                return .Some(line)
+            }
+            return .None
+        }
+    }
+}
+
+/// Writes `text` plus a newline to `fd`.
+pub fn send_line(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    payload.push_str(text)
+    payload.push_str("\n")
+    std.sys.Net.send(fd, payload.view_of())?
+}
+
+/// Reads one `\n`-terminated line one byte at a time, so no byte after the
+/// newline is consumed. Needed for the Attach ack, whose next bytes are raw
+/// PTY output.
+pub fn read_line_exact(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let one: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+    loop {
+        one.clear()
+        let n: u64 = std.sys.Net.recv(fd, mut one)?
+        if n == 0u64 {
+            return .None
+        }
+        out.push_bytes(one.view_of())
+        if one.byte(0u64) == 10u8 {
+            break
+        }
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// One request/response exchange on an already connected socket.
+priv fn exchange(fd: std.os.Fd, id: str, command: bgrun.proto.Command) -> Result<str, RpcError> needs { std.sys.Net } {
+    let request: str = bgrun.proto.encode_request(bgrun.proto.Request.new(id.clone(), command.clone()))
+    try {
+        send_line(fd, request)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(RpcError.Io { path: "send" }),
+    }
+    let reader: LineReader = LineReader.new()
+    try {
+        match reader.next(fd)? {
+            .Some(line) => .Ok(line),
+            .None => .Err(RpcError.Io { path: "closed" }),
+        }
+    } catch {
+        std.sys.IoError { .. } => .Err(RpcError.Io { path: "recv" }),
+    }
+}
+
+/// Connects to `socket`, sends one request, and returns the raw response line.
+pub fn call(socket: str, id: str, command: bgrun.proto.Command) -> str needs { std.sys.Unix, std.sys.Net } fails { RpcError } {
+    let fd: std.os.Fd = try {
+        std.sys.Unix.connect(socket)?
+    } catch {
+        std.sys.IoError { .. } => fail RpcError.Connect { path: socket.clone() },
+    }
+    let outcome: Result<str, RpcError> = exchange(fd, id, command)
+    let _ = close_fd(move fd)
+    match outcome {
+        .Ok(line) => line,
+        .Err(err) => fail err,
+    }
+}
+
+/// Decodes one response line, returning its dynamic `data` (or failing with
+/// the daemon's error message).
+pub fn response_data(line: str) -> std.json.Value fails { RpcError } {
+    let response: bgrun.proto.Response<std.json.Value> = try {
+        bgrun.proto.decode_response(line)?
+    } catch {
+        std.json.Bad { .. } => fail RpcError.Decode { message: "not a response envelope" },
+    }
+    if !response.ok {
+        match response.error {
+            .Some(message) => fail RpcError.Daemon { message },
+            .None => fail RpcError.Daemon { message: "daemon error" },
+        }
+    }
+    match response.data {
+        .Some(data) => data,
+        .None => fail RpcError.Daemon { message: "daemon returned no data" },
+    }
+}
+
+/// Decodes one response line's `data` as `T`.
+pub fn decode_data<T: std.Json>(line: str) -> T fails { RpcError } {
+    let data: std.json.Value = response_data(line)?
+    let text: str = std.json.encode(data)
+    try {
+        std.json.decode<T>(text)?
+    } catch {
+        std.json.Bad { .. } => fail RpcError.Decode { message: "unexpected data shape" },
+    }
+}
+
+/// Checks that a response is `ok: true`, ignoring its data.
+pub fn check_response(line: str) fails { RpcError } {
+    let response: bgrun.proto.Response<std.json.Value> = try {
+        bgrun.proto.decode_response(line)?
+    } catch {
+        std.json.Bad { .. } => fail RpcError.Decode { message: "not a response envelope" },
+    }
+    if !response.ok {
+        match response.error {
+            .Some(message) => fail RpcError.Daemon { message },
+            .None => fail RpcError.Daemon { message: "daemon error" },
+        }
+    }
+}
+
+// ── typed one-shot calls ─────────────────────────────────────────────────────
+
+/// Jobs in `bgrun list` order (oldest `started_at` first).
+pub fn list_jobs(socket: str, workspace: Option<str>, id: str) -> Vec<bgrun.proto.JobRecord> needs { std.sys.Unix, std.sys.Net } fails { RpcError } {
+    let line: str = call(socket, id, bgrun.proto.Command.List { workspace: workspace.clone() })?
+    let jobs: Vec<bgrun.proto.JobRecord> = decode_data<Vec<bgrun.proto.JobRecord>>(line)?
+    jobs.sort_by(|a: bgrun.proto.JobRecord, b: bgrun.proto.JobRecord| std.text.cmp(a.started_at, b.started_at))
+    jobs
+}
+
+/// Resource stats of one job.
+pub fn fetch_stats(socket: str, job: str, id: str) -> bgrun.proto.ResourceStats needs { std.sys.Unix, std.sys.Net } fails { RpcError } {
+    decode_data<bgrun.proto.ResourceStats>(call(socket, id, bgrun.proto.Command.Stats { id: job.clone() })?)?
+}
+
+/// The last `lines` log lines of one job.
+pub fn tail_lines(socket: str, job: str, lines: u64, id: str) -> bgrun.proto.TailResult needs { std.sys.Unix, std.sys.Net } fails { RpcError } {
+    let args: bgrun.proto.TailArgs = bgrun.proto.TailArgs { id: job.clone(), lines }
+    decode_data<bgrun.proto.TailResult>(call(socket, id, bgrun.proto.Command.Tail(args))?)?
+}
+
+/// The log digest of one job.
+pub fn fetch_digest(socket: str, job: str, id: str) -> bgrun.proto.LogDigest needs { std.sys.Unix, std.sys.Net } fails { RpcError } {
+    let args: bgrun.proto.TailArgs = bgrun.proto.TailArgs { id: job.clone(), lines: 0u64, digest: true }
+    let data: std.json.Value = response_data(call(socket, id, bgrun.proto.Command.Tail(args))?)?
+    let digest_value: std.json.Value = match data.get_view("digest") {
+        .Some(inner) => inner.to_owned(),
+        .None => data,
+    }
+    let text: str = std.json.encode(digest_value)
+    try {
+        std.json.decode<bgrun.proto.LogDigest>(text)?
+    } catch {
+        std.json.Bad { .. } => fail RpcError.Decode { message: "digest shape" },
+    }
+}
+
+/// The last `lines` text lines of one job's terminal screen.
+pub fn screen_lines(socket: str, job: str, lines: u64, id: str) -> Vec<str> needs { std.sys.Unix, std.sys.Net } fails { RpcError } {
+    let command: bgrun.proto.Command = bgrun.proto.Command.Screen { id: job.clone(), lines, strip_ansi: false }
+    decode_data<Vec<str>>(call(socket, id, command)?)?
+}
+
+// ── daemon events ───────────────────────────────────────────────────────────
+
+/// Everything a background task reports back to the UI thread.
+pub enum DaemonEvent {
+    JobsUpdated(Vec<bgrun.proto.JobRecord>),
+    StatsUpdated { id: str, stats: bgrun.proto.ResourceStats },
+    /// Raw PTY bytes or rendered log text for the stage of job `id`.
+    Bytes { id: str, bytes: Vec<u8> },
+    StreamClosed { id: str },
+    DigestLoaded(bgrun.proto.LogDigest),
+    LogsLoaded(Vec<str>),
+    RunStarted(bgrun.proto.JobRecord),
+    Toast(str),
+    DaemonIdle,
+    Error(str),
+    Noop,
+}
+
+// ── poller ──────────────────────────────────────────────────────────────────
+
+/// Inputs the poller task reads each turn.
+pub struct PollCtl {
+    pub workspace: Option<str> = Option.None,
+    pub selected: Option<str> = Option.None,
+    pub poll_ms: u64 = 1000u64,
+}
+
+/// A change to `PollCtl`, sent by the UI thread.
+pub enum PollCmd {
+    Workspace(Option<str>),
+    Selected(Option<str>),
+    PollMs(u64),
+}
+
+/// Applies every queued poll change.
+pub fn drain_poll_cmds(cmds: std.sync.Channel<PollCmd>, mut ctl: PollCtl) {
+    loop {
+        match cmds.try_recv() {
+            .Ok(cmd) => match cmd {
+                .Workspace(ws) => ctl.workspace = ws,
+                .Selected(sel) => ctl.selected = sel,
+                .PollMs(ms) => ctl.poll_ms = ms,
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+/// Sleeps `ms` in short slices so `stop` is noticed promptly. Cancellation of
+/// the enclosing scope is swallowed: the caller checks `stop` after.
+pub fn nap(ms: u64, stop: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    let left: u64 = ms
+    while left > 0u64 && stop.load(std.sync.Ordering.Acquire) == 0u64 {
+        let slice: u64 = if left > 50u64 { 50u64 } else { left }
+        let slept: bool = try {
+            std.tasks.sleep(std.time.millis(slice.to_i64()))?
+            true
+        } catch {
+            std.tasks.Cancelled { .. } => false,
+        }
+        if !slept {
+            return
+        }
+        left -= slice
+    }
+}
+
+/// Polls the job list (and the selected job's stats) forever, or until `stop`.
+///
+/// A missing daemon is expected after idle shutdown: it reports
+/// `DaemonIdle` and never autostarts it.
+pub fn poller(
+    socket: str,
+    tx: std.sync.Channel<DaemonEvent>,
+    cmds: std.sync.Channel<PollCmd>,
+    waker: terminal.Waker,
+    stop: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    let ctl: PollCtl = PollCtl {}
+    let counter: u64 = 0u64
+    while stop.load(std.sync.Ordering.Acquire) == 0u64 {
+        drain_poll_cmds(cmds, mut ctl)
+        counter += 1u64
+        let id: str = request_id("poll", counter, std.sys.Clock.now())
+        let fetched: Result<Vec<bgrun.proto.JobRecord>, RpcError> = try {
+            .Ok(list_jobs(socket, ctl.workspace, id)?)
+        } catch {
+            err => .Err(err),
+        }
+        match fetched {
+            .Ok(jobs) => {
+                let _ = tx.send(DaemonEvent.JobsUpdated(jobs))
+                let _ = waker.wake()
+            },
+            .Err(_) => {
+                let _ = tx.send(DaemonEvent.DaemonIdle)
+                let _ = waker.wake()
+                nap(ctl.poll_ms, stop)
+                continue
+            },
+        }
+        if ctl.selected is .Some(job) {
+            counter += 1u64
+            let sid: str = request_id("stats", counter, std.sys.Clock.now())
+            let measured: Result<bgrun.proto.ResourceStats, RpcError> = try {
+                .Ok(fetch_stats(socket, job, sid)?)
+            } catch {
+                err => .Err(err),
+            }
+            match measured {
+                .Ok(stats) => {
+                    let _ = tx.send(DaemonEvent.StatsUpdated { id: job.clone(), stats })
+                    let _ = waker.wake()
+                },
+                .Err(_) => (),
+            }
+        }
+        nap(ctl.poll_ms, stop)
+    }
+}
+
+// ── executor ───────────────────────────────────────────────────────────────
+
+/// One-shot daemon commands the UI asks for without ever blocking itself.
+pub enum ExecCommand {
+    Restart { id: str },
+    Stop { id: str },
+    Kill { id: str },
+    Clean { workspace: Option<str> },
+    Send { id: str, data: str },
+    Resize { id: str, cols: u16, rows: u16 },
+    Digest { id: str },
+    Logs { id: str },
+    Export { id: str, path: str },
+    Run { cmdline: str, workspace: Option<str>, pty: bool },
+}
+
+/// Builds the `RunArgs` for a command line typed in the New job prompt.
+///
+/// The whole line goes through `sh -c`, like the Rust TUI does for shell
+/// syntax and multi-word commands; this keeps quoting and pipelines exact
+/// without a shell-word parser in the TUI.
+pub fn run_args(cmdline: str, workspace: Option<str>, pty: bool) -> bgrun.proto.RunArgs {
+    let cmd: Vec<str> = ["sh", "-c", cmdline.clone()]
+    bgrun.proto.RunArgs { cmd, workspace: workspace.clone(), pty }
+}
+
+/// The event for one daemon exchange: `ok` on success, the error text on failure.
+priv fn settled<T>(outcome: Result<T, RpcError>, ok: DaemonEvent) -> DaemonEvent {
+    match outcome {
+        .Ok(_) => ok,
+        .Err(err) => DaemonEvent.Error(err.message()),
+    }
+}
+
+/// `call` with its failure kept as a `Result` so callers can settle it.
+priv fn attempt(socket: str, id: str, command: bgrun.proto.Command) -> Result<str, RpcError> needs { std.sys.Unix, std.sys.Net } {
+    try {
+        .Ok(call(socket, id, command)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+/// Runs one queued command and reports its outcome as one event.
+pub fn run_exec(socket: str, cmd: ExecCommand, counter: u64, now: u64) -> DaemonEvent needs { std.sys.Unix, std.sys.Net } {
+    let id: str = request_id("exec", counter, now)
+    match cmd {
+        .Restart { id: job } => settled(attempt(socket, id, bgrun.proto.Command.Restart { id: job.clone(), timeout_ms: 10000u64 }), DaemonEvent.Toast("restarted")),
+        .Stop { id: job } => settled(attempt(socket, id, bgrun.proto.Command.Stop { id: job.clone(), timeout_ms: 10000u64 }), DaemonEvent.Toast("stopped")),
+        .Kill { id: job } => settled(attempt(socket, id, bgrun.proto.Command.Kill(bgrun.proto.KillArgs.by_id(job.clone()))), DaemonEvent.Toast("killed")),
+        .Clean { workspace } => {
+            let outcome: Result<str, RpcError> = attempt(socket, id, bgrun.proto.Command.Clean { workspace: workspace.clone() })
+            match outcome {
+                .Ok(line) => {
+                    let decoded: Result<bgrun.proto.CleanResult, RpcError> = try {
+                        .Ok(decode_data<bgrun.proto.CleanResult>(line)?)
+                    } catch {
+                        err => .Err(err),
+                    }
+                    match decoded {
+                        .Ok(result) => DaemonEvent.Toast("cleaned ${result.removed} job(s)"),
+                        .Err(err) => DaemonEvent.Error(err.message()),
+                    }
+                },
+                .Err(err) => DaemonEvent.Error(err.message()),
+            }
+        },
+        .Send { id: job, data } => settled(attempt(socket, id, bgrun.proto.Command.Send { id: job.clone(), data: data.clone() }), DaemonEvent.Noop),
+        .Resize { id: job, cols, rows } => settled(attempt(socket, id, bgrun.proto.Command.ResizePty { id: job.clone(), cols, rows }), DaemonEvent.Noop),
+        .Digest { id: job } => {
+            let outcome: Result<bgrun.proto.LogDigest, RpcError> = try {
+                .Ok(fetch_digest(socket, job, id)?)
+            } catch {
+                err => .Err(err),
+            }
+            match outcome {
+                .Ok(digest) => DaemonEvent.DigestLoaded(digest),
+                .Err(err) => DaemonEvent.Error(err.message()),
+            }
+        },
+        .Logs { id: job } => {
+            let outcome: Result<bgrun.proto.TailResult, RpcError> = try {
+                .Ok(tail_lines(socket, job, 200u64, id)?)
+            } catch {
+                err => .Err(err),
+            }
+            match outcome {
+                .Ok(result) => {
+                    let lines: Vec<str> = Vec.with_capacity<str>(result.lines.len())
+                    for i in 0..result.lines.len() {
+                        lines.push(result.lines[i].content.clone())
+                    }
+                    DaemonEvent.LogsLoaded(lines)
+                },
+                .Err(err) => DaemonEvent.Error(err.message()),
+            }
+        },
+        .Export { id: job, path } => {
+            let command: bgrun.proto.Command = bgrun.proto.Command.Export {
+                id: job.clone(),
+                path: path.clone(),
+                lines: .None,
+                level: .None,
+                stream: .None,
+                strip_ansi: false,
+                filter_regex: .None,
+                since_ms: .None,
+            }
+            settled(attempt(socket, id, command), DaemonEvent.Toast("exported to ${path}"))
+        },
+        .Run { cmdline, workspace, pty } => {
+            let args: bgrun.proto.RunArgs = run_args(cmdline, workspace, pty)
+            let outcome: Result<bgrun.proto.JobRecord, RpcError> = try {
+                let line: str = call(socket, id, bgrun.proto.Command.Run(args))?
+                .Ok(decode_data<bgrun.proto.JobRecord>(line)?)
+            } catch {
+                err => .Err(err),
+            }
+            match outcome {
+                .Ok(record) => DaemonEvent.RunStarted(record),
+                .Err(err) => DaemonEvent.Error(err.message()),
+            }
+        },
+    }
+}
+
+/// Executes queued commands forever, or until `stop`.
+pub fn executor(
+    socket: str,
+    cmds: std.sync.Channel<ExecCommand>,
+    tx: std.sync.Channel<DaemonEvent>,
+    waker: terminal.Waker,
+    stop: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    let counter: u64 = 0u64
+    while stop.load(std.sync.Ordering.Acquire) == 0u64 {
+        match cmds.try_recv() {
+            .Ok(cmd) => {
+                counter += 1u64
+                let ev: DaemonEvent = run_exec(socket, cmd, counter, std.sys.Clock.now())
+                let _ = tx.send(move ev)
+                let _ = waker.wake()
+            },
+            .Err(.Empty) => nap(20u64, stop),
+            .Err(.Closed) => break,
+        }
+    }
+}
+
+// ── stream supervisor ──────────────────────────────────────────────────────
+
+/// Which viewport stream a job gets.
+@derive(std.Eq, Copy)
+pub enum StreamKind {
+    /// Raw PTY attach; keystrokes go back through `Command.Send`.
+    Pty,
+    /// `StreamLogs` from the beginning, replayed into the same vt terminal.
+    Logs,
+}
+
+/// A request to (re)target the viewport stream.
+pub enum StreamCmd {
+    Start { id: str, kind: StreamKind },
+    Stop,
+}
+
+/// The poll token registered for a stream socket.
+priv const STREAM_TOKEN: std.sys.Token = std.sys.Token { raw: 7u64 }
+
+/// The poll wait slice: short enough that `stop` and a new selection are seen
+/// promptly, long enough to idle cheaply.
+priv const STREAM_WAIT_NS: u64 = 50_000_000u64
+
+/// Waits for the next stream command while checking `stop`.
+fn next_stream_cmd(cmds: std.sync.Channel<StreamCmd>, stop: std.sync.Atomic<u64>) -> Option<StreamCmd> needs { std.tasks.Tasks } {
+    while stop.load(std.sync.Ordering.Acquire) == 0u64 {
+        match cmds.try_recv() {
+            .Ok(cmd) => return .Some(cmd.clone()),
+            .Err(.Empty) => nap(20u64, stop),
+            .Err(.Closed) => return .None,
+        }
+    }
+    .None
+}
+
+/// Reads one chunk from a poll-ready socket into `buf`, shipping it as a
+/// `Bytes` event. Returns `false` at EOF or on error.
+fn stream_chunk(fd: std.os.Fd, id: str, tx: std.sync.Channel<DaemonEvent>, waker: terminal.Waker, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net, terminal.TermWakeSys } {
+    buf.clear()
+    let n: u64 = try {
+        std.sys.Net.recv(fd, mut buf)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if n == 0u64 {
+        return false
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    out.push_bytes(buf.view_of())
+    let _ = tx.send(DaemonEvent.Bytes { id: id.clone(), bytes: out })
+    let _ = waker.wake()
+    true
+}
+
+/// Reads and forwards one NDJSON line of the log stream.
+fn stream_log_line(fd: std.os.Fd, mut reader: LineReader, id: str, tx: std.sync.Channel<DaemonEvent>, waker: terminal.Waker) -> bool needs { std.sys.Net, terminal.TermWakeSys } {
+    let maybe: Option<str> = try {
+        reader.next(fd)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let line: str = match maybe {
+        .Some(line) => line,
+        .None => return false,
+    }
+    let parsed: bgrun.proto.LogLine = try {
+        std.json.decode<bgrun.proto.LogLine>(line)?
+    } catch {
+        std.json.Bad { .. } => return true,
+    }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(parsed.content.len() + 2u64)
+    bytes.push_bytes(parsed.content)
+    bytes.push_bytes("\r\n")
+    let _ = tx.send(DaemonEvent.Bytes { id: id.clone(), bytes })
+    let _ = waker.wake()
+    true
+}
+
+/// Sends the stream request and consumes its ack. Returns `false` when the
+/// daemon refused the stream.
+fn open_stream_ack(fd: std.os.Fd, id: str, kind: StreamKind, counter: u64, now: u64) -> (bool, LineReader) needs { std.sys.Net } {
+    let reader: LineReader = LineReader.new()
+    let req_id: str = request_id("stream", counter, now)
+    let command: bgrun.proto.Command = match kind {
+        .Pty => bgrun.proto.Command.Attach { id: id.clone(), replay: true },
+        .Logs => bgrun.proto.Command.StreamLogs { id: id.clone(), cursor: .Some(0u64), level: .None, filter_regex: .None },
+    }
+    let request: str = bgrun.proto.encode_request(bgrun.proto.Request.new(req_id, command))
+    try {
+        send_line(fd, request)?
+    } catch {
+        std.sys.IoError { .. } => return (false, reader),
+    }
+    let ack: Option<str> = try {
+        match kind {
+            .Pty => read_line_exact(fd)?,
+            .Logs => reader.next(fd)?,
+        }
+    } catch {
+        std.sys.IoError { .. } => return (false, reader),
+    }
+    let line: str = match ack {
+        .Some(line) => line,
+        .None => return (false, reader),
+    }
+    let ok: bool = try {
+        let response: bgrun.proto.Response<std.json.Value> = bgrun.proto.decode_response(line)?
+        response.ok
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    (ok, reader)
+}
+
+/// Owns the viewport stream: one connection at a time, retargeted by
+/// `StreamCmd`, cancelled by `stop`.
+pub fn stream_supervisor(
+    socket: str,
+    cmds: std.sync.Channel<StreamCmd>,
+    tx: std.sync.Channel<DaemonEvent>,
+    waker: terminal.Waker,
+    stop: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.tasks.Tasks, terminal.TermWakeSys } {
+    let counter: u64 = 0u64
+    let pending: Option<StreamCmd> = Option.None
+    while stop.load(std.sync.Ordering.Acquire) == 0u64 {
+        let first: Option<StreamCmd> = std.mem.take(mut pending)
+        let cmd: StreamCmd = match first {
+            .Some(c) => c,
+            .None => match next_stream_cmd(cmds, stop) {
+                .Some(c) => c,
+                .None => break,
+            },
+        }
+        let (id, kind): (str, StreamKind) = match cmd {
+            .Stop => continue,
+            .Start { id, kind } => (id, kind),
+        }
+        let maybe_fd: Option<std.os.Fd> = try {
+            .Some(std.sys.Unix.connect(socket)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let fd: std.os.Fd = match maybe_fd {
+            .Some(fd) => fd,
+            .None => {
+                let _ = tx.send(DaemonEvent.Error("stream: cannot reach daemon"))
+                let _ = waker.wake()
+                continue
+            },
+        }
+        counter += 1u64
+        let (ok, reader): (bool, LineReader) = open_stream_ack(fd, id, kind, counter, counter)
+        if !ok {
+            let _ = tx.send(DaemonEvent.Error("stream: attach refused"))
+            let _ = waker.wake()
+        } else {
+            let next: Option<StreamCmd> = serve_stream(fd, id, kind, tx, cmds, stop, move reader, waker)
+            if next is .None {
+                let _ = tx.send(DaemonEvent.StreamClosed { id: id.clone() })
+                let _ = waker.wake()
+            }
+            pending = next
+        }
+        let _ = close_fd(move fd)
+    }
+}
+
+/// Serves one stream connection until it ends, `stop` is set, or a new
+/// `StreamCmd` arrives (returned so the supervisor can retarget at once).
+/// `reader` carries the ack's leftover bytes into the log stream.
+fn serve_stream(
+    fd: std.os.Fd,
+    id: str,
+    kind: StreamKind,
+    tx: std.sync.Channel<DaemonEvent>,
+    cmds: std.sync.Channel<StreamCmd>,
+    stop: std.sync.Atomic<u64>,
+    move reader: LineReader,
+    waker: terminal.Waker,
+) -> Option<StreamCmd> needs { std.sys.Net, std.sys.Poll, terminal.TermWakeSys } {
+    let poller: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let registered: bool = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), STREAM_TOKEN, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !registered {
+        let _ = close_poller(mut poller)
+        return .None
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let logs: LineReader = reader
+    let out: Option<StreamCmd> = Option.None
+    loop {
+        if stop.load(std.sync.Ordering.Acquire) != 0u64 {
+            break
+        }
+        match cmds.try_recv() {
+            .Ok(cmd) => {
+                out = .Some(cmd.clone())
+                break
+            },
+            .Err(.Empty) => (),
+            .Err(.Closed) => break,
+        }
+        events.clear()
+        let ready: u64 = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(STREAM_WAIT_NS))?
+        } catch {
+            std.sys.IoError { .. } => break,
+        }
+        if ready == 0u64 {
+            continue
+        }
+        let alive: bool = match kind {
+            .Pty => stream_chunk(fd, id, tx, waker, mut buf),
+            .Logs => stream_log_line(fd, mut logs, id, tx, waker),
+        }
+        if !alive {
+            break
+        }
+    }
+    let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+    let _ = close_poller(mut poller)
+    out
+}
+
+// ── quiet closes ───────────────────────────────────────────────────────────
+
+/// Closes `fd`, reporting success. A close error has no recovery, so it is
+/// returned rather than raised, and every caller decides whether to care.
+pub fn close_fd(move fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Closes a poller, reporting success (same reasoning as `close_fd`).
+pub fn close_poller(mut p: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.close(mut p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

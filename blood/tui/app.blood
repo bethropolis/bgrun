@@ -1,1 +1,267 @@
 namespace bgrun.tui
+
+/// Options for `run`: a workspace filter, a starting theme, and path overrides
+/// (mainly for tests and embedding).
+pub struct RunOptions {
+    pub workspace: Option<str> = Option.None,
+    pub theme: Option<str> = Option.None,
+    pub socket: Option<str> = Option.None,
+    pub settings_path: Option<str> = Option.None,
+}
+
+/// Empty options.
+pub fn RunOptions.new() -> RunOptions {
+    RunOptions {}
+}
+
+/// Runs the interactive TUI until the user quits, returning a process exit code.
+///
+/// This is a library entry: the caller's root `main` must provide the services
+/// this function needs, for example
+///
+///     provide {
+///         std.sys.Host, std.tasks.PoolTasks,
+///         terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+///         std.os.Libc, std.os.ExitCleanup,
+///     } {
+///         bgrun.tui.run(options)
+///     }
+///
+/// Quitting the TUI leaves the daemon and every job running.
+pub fn run(options: RunOptions) -> u8 needs {
+    std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll,
+    std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    std.os.Libc, std.os.ExitCleanup,
+} {
+    let socket: str = match options.socket {
+        .Some(path) => path,
+        .None => socket_path(),
+    }
+    let settings_file: str = match options.settings_path {
+        .Some(path) => path,
+        .None => settings_path(),
+    }
+    let loaded: TuiSettings = load_from_path(settings_file)
+    let settings: TuiSettings = match options.theme {
+        .Some(name) => match ThemeKind.from_slug(name) {
+            .Some(kind) => TuiSettings { theme: kind, ..loaded },
+            .None => loaded,
+        },
+        .None => loaded,
+    }
+    let cfg: tui.RunConfig = tui.RunConfig { alt_screen: true, mouse: settings.mouse, kitty: true, probes: true }
+    let host: terminal.Host = tui.open_host(cfg)
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        return 1u8
+    }
+    let ws: terminal.Winsize = host.size()
+    let caps: terminal.Caps = terminal.caps_from_env()
+    let rt: tui.Runtime<u8> = tui.Runtime.new<u8>(ws.ws_col, ws.ws_row, ui.tokens.Theme.Dark, caps, cfg)
+    rt.note_host_size(ws)
+    rt.set_theme(Theme.to_tui(settings.theme, caps.color))
+    let app: App = App.new(settings, ws.ws_row, ws.ws_col)
+    app.settings_label = tilde_path(settings_file)
+    app.workspace_filter = options.workspace.clone()
+    let wch: terminal.WakeChannel = terminal.WakeChannel.open()
+    let waker: terminal.Waker = wch.waker()
+    let tx: std.sync.Channel<DaemonEvent> = std.sync.Channel.unbounded<DaemonEvent>()
+    let exec_tx: std.sync.Channel<ExecCommand> = std.sync.Channel.unbounded<ExecCommand>()
+    let poll_tx: std.sync.Channel<PollCmd> = std.sync.Channel.unbounded<PollCmd>()
+    let stream_tx: std.sync.Channel<StreamCmd> = std.sync.Channel.unbounded<StreamCmd>()
+    let stop: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let buf: [u8; 4096] = [0u8; 4096]
+    let events: Vec<terminal.Event> = Vec.with_capacity<terminal.Event>(64)
+    let code: u8 = 0u8
+    let _ = poll_tx.send(PollCmd.Workspace(app.workspace_filter.clone()))
+    let _ = poll_tx.send(PollCmd.PollMs(app.settings.poll_ms))
+    scope {
+        let poller_task = fork { poller(socket, tx, poll_tx, waker, stop) }
+        let exec_task = fork { executor(socket, exec_tx, tx, waker, stop) }
+        let stream_task = fork { stream_supervisor(socket, stream_tx, tx, waker, stop) }
+        loop {
+            if !host.is_tty() {
+                break
+            }
+            if rt.modes.want != 0u8 {
+                if !host.apply(mut rt.modes) {
+                    break
+                }
+            }
+            // Background events.
+            loop {
+                match tx.try_recv() {
+                    .Ok(ev) => {
+                        app.apply_daemon_event(ev, host.now())
+                        sync_stream(mut app, stream_tx)
+                    },
+                    .Err(_) => break,
+                }
+            }
+            let _ = poll_tx.send(PollCmd.Workspace(app.workspace_filter.clone()))
+            let _ = poll_tx.send(PollCmd.Selected(App.selected_id(app)))
+            let _ = poll_tx.send(PollCmd.PollMs(app.settings.poll_ms))
+            app.expire_toast(host.now())
+            if app.should_quit {
+                break
+            }
+            let lay: Layout = layout(app.term_cols, app.term_rows, app.show_rail, app.settings.sidebar_width, app.settings.chrome)
+            app.set_stage_size(lay.stage_pty.w, lay.stage_pty.h)
+            app.ensure_rail_visible(lay.rail_list.h.to_u64())
+            if app.dirty {
+                let _ = render_frame(mut rt, app, host.now(), lay)
+                if !rt.flush(mut host) {
+                    break
+                }
+                app.dirty = false
+                sync_pty_size(mut app, exec_tx)
+            }
+            // A lone ESC (or an unfinished sequence) has a decoder deadline: wake for it and
+            // let the decoder expire the pending bytes when it passes.
+            let kd: u64 = rt.keys.deadline
+            let now: u64 = host.now()
+            // Without a wake channel, background events cannot interrupt the wait, so
+            // poll on a short timeout instead of sleeping forever.
+            let wait_ns: i64 = if kd == 0u64 {
+                if wch.is_open() { -1i64 } else { 100_000_000i64 }
+            } else if kd <= now {
+                0i64
+            } else {
+                (kd - now).to_i64()
+            }
+            host.sync_input_deadline(kd)
+            let ready: i32 = wch.wait_host(mut host, -1i32, wait_ns)
+            if ready < 0 {
+                break
+            }
+            let expired: bool = kd != 0u64 && host.now() >= kd
+            if ready == 0i32 && !expired {
+                continue
+            }
+            if expired {
+                events.clear()
+                rt.step_host_bytes([], false, host.now(), mut events)
+                for i in 0..events.len() {
+                    let ev: terminal.Event = events[i]
+                    let _ = rt.route_event(ev)
+                    let action: Action = handle_event(mut app, ev, [], host.now())
+                    apply_action(mut app, action, exec_tx, settings_file, host.now())
+                }
+            }
+            if (ready & terminal.WAIT_RESIZE) != 0 {
+                let ws2: terminal.Winsize = host.size()
+                rt.resize(ws2.ws_col, ws2.ws_row)
+                rt.note_host_size(ws2)
+                app.term_resized(ws2.ws_col, ws2.ws_row)
+            }
+            if (ready & terminal.WAIT_INPUT) != 0 {
+                let got: i64 = host.read(host.now(), mut buf)
+                if got < 0 {
+                    break
+                }
+                if got > 0 {
+                    let is_report: bool = host.last_read_was_report()
+                    let slice: [u8] = buf[0..got.to_u64()]
+                    events.clear()
+                    rt.step_host_bytes(slice, is_report, host.now(), mut events)
+                    for i in 0..events.len() {
+                        let ev: terminal.Event = events[i]
+                        let _ = rt.route_event(ev)
+                        if rt.is_dirty() {
+                            app.dirty = true
+                        }
+                        // `Paste` spans index the runtime's pending input buffer, not this read.
+                        let action: Action = handle_event(mut app, ev, rt.rx.view_of(), host.now())
+                        apply_action(mut app, action, exec_tx, settings_file, host.now())
+                        sync_stream(mut app, stream_tx)
+                    }
+                }
+            }
+        }
+        stop.store(1u64, std.sync.Ordering.Release)
+        std.tasks.Task.cancel(move poller_task)
+        std.tasks.Task.cancel(move exec_task)
+        std.tasks.Task.cancel(move stream_task)
+    }
+    std.sync.Channel.release(move tx)
+    std.sync.Channel.release(move exec_tx)
+    std.sync.Channel.release(move poll_tx)
+    std.sync.Channel.release(move stream_tx)
+    terminal.WakeChannel.close(move wch)
+    let _ = terminal.Host.close(move host)
+    code
+}
+
+/// Executes one key/mouse action, queueing daemon work instead of blocking.
+pub fn apply_action(mut a: App, action: Action, exec_tx: std.sync.Channel<ExecCommand>, settings_file: str, now: u64) needs { std.sys.Fs } {
+    match action {
+        .None => (),
+        .Redraw => a.dirty = true,
+        .Quit => a.should_quit = true,
+        .Exec(cmd) => {
+            let _ = exec_tx.send(cmd.clone())
+            a.dirty = true
+        },
+        .SaveSettings => {
+            let saved: bool = try {
+                save_to_path(settings_file, a.settings)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if saved {
+                a.set_toast("settings saved", now)
+            } else {
+                a.set_toast("settings save failed", now)
+            }
+        },
+    }
+}
+
+/// Retargets the viewport stream after a selection or job-state change.
+pub fn sync_stream(mut a: App, cmds: std.sync.Channel<StreamCmd>) {
+    let want_id: Option<str> = App.selected_id(a)
+    let want_kind: Option<StreamKind> = App.stream_kind(a)
+    let id_same: bool = option_str_eq(a.stream_id, want_id)
+    let kind_same: bool = match want_kind {
+        .Some(kind) => a.stream_pty == (kind is .Pty),
+        .None => a.stream_id is .None,
+    }
+    if id_same && kind_same {
+        return
+    }
+    let _ = cmds.send(StreamCmd.Stop)
+    match want_id {
+        .Some(id) => match want_kind {
+            .Some(kind) => {
+                a.clear_stage()
+                let _ = cmds.send(StreamCmd.Start { id, kind })
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    a.stream_id = App.selected_id(a)
+    a.stream_pty = match want_kind {
+        .Some(kind) => kind is .Pty,
+        .None => false,
+    }
+}
+
+/// Sends ResizePty when the stage size changed for a live PTY stream.
+pub fn sync_pty_size(mut a: App, exec_tx: std.sync.Channel<ExecCommand>) {
+    if a.stream_id is .None || !a.stream_pty {
+        return
+    }
+    if a.stage_cols == a.pty_cols && a.stage_rows == a.pty_rows {
+        return
+    }
+    a.pty_cols = a.stage_cols
+    a.pty_rows = a.stage_rows
+    match a.stream_id {
+        .Some(id) => {
+            let _ = exec_tx.send(ExecCommand.Resize { id: id.clone(), cols: a.stage_cols, rows: a.stage_rows })
+        },
+        .None => (),
+    }
+}

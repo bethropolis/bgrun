@@ -1,0 +1,542 @@
+namespace bgrun.tui
+
+/// What one handled event asks the app loop to do.
+///
+/// Host events are converted here into `Action`s; everything in this file is a
+/// pure state transition and the app loop executes the actions.
+pub enum Action {
+    None,
+    Redraw,
+    Quit,
+    Exec(ExecCommand),
+    SaveSettings,
+}
+
+/// Whether two optional ids are equal.
+pub fn option_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y,
+            .None => false,
+        },
+        .None => b is .None,
+    }
+}
+
+/// The `vt` key event for host key fields, or `.None` for non-key events.
+/// `code` is what the key types (`'a'` for both a and ctrl+a), so printable
+/// text is only attached when no chord modifier is held; the encoder turns
+/// ctrl/alt into control bytes.
+pub fn vt_key_of(code: u32, mods: u8, kind: u8) -> Option<vt.KeyEvent> {
+    let action: vt.KeyAction = if kind == terminal.KEY_RELEASE {
+        .Release
+    } else if kind == terminal.KEY_REPEAT {
+        .Repeat
+    } else {
+        .Press
+    }
+    let text: str = if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0
+        && is_printable(code)
+    {
+        std.text.from_scalar(code)
+    } else {
+        ""
+    }
+    .Some(vt.KeyEvent { key: vt_key_code(code), mods: vt.KeyMods.from_ui_bits(mods), action, text })
+}
+
+/// A scalar a terminal would display: not a C0/C1 control, DEL, or a surrogate.
+pub fn is_printable(code: u32) -> bool {
+    code >= 0x20u32 && code != 0x7Fu32 && code < 0x110000u32 && (code < 0xD800u32 || code > 0xDFFFu32) && (code < 0x80u32 || code > 0x9Fu32)
+}
+
+/// Host key code -> `vt.Key`. `terminal.KEY_*` are `ui.tokens.KEY_*`; anything
+/// else is a scalar.
+pub fn vt_key_code(code: u32) -> vt.Key {
+    if code == terminal.KEY_ENTER { return .Enter }
+    if code == terminal.KEY_TAB { return .Tab }
+    if code == terminal.KEY_BACKSPACE { return .Backspace }
+    if code == terminal.KEY_ESCAPE { return .Escape }
+    if code == terminal.KEY_INSERT { return .Insert }
+    if code == terminal.KEY_DELETE { return .Delete }
+    if code == terminal.KEY_LEFT { return .Left }
+    if code == terminal.KEY_RIGHT { return .Right }
+    if code == terminal.KEY_UP { return .Up }
+    if code == terminal.KEY_DOWN { return .Down }
+    if code == terminal.KEY_HOME { return .Home }
+    if code == terminal.KEY_END { return .End }
+    if code == terminal.KEY_PAGE_UP { return .PageUp }
+    if code == terminal.KEY_PAGE_DOWN { return .PageDown }
+    if code >= terminal.KEY_F1 && code < terminal.KEY_F1 + 35u32 {
+        return .F((code - terminal.KEY_F1 + 1u32).to_u8())
+    }
+    .Char(code)
+}
+
+/// The `vt` mouse event for host mouse fields. Wheel kinds become wheel
+/// buttons with a press action; drag and move become `.Move`; release stays a
+/// release so SGR can send `m`.
+pub fn vt_mouse_of(kind: u8, button: u8, col: u32, row: u32, mods: u8) -> Option<vt.MouseEvent> {
+    let action: vt.MouseAction = if kind == terminal.MOUSE_RELEASE {
+        .Release
+    } else if kind == terminal.MOUSE_DRAG || kind == terminal.MOUSE_MOVE {
+        .Move
+    } else {
+        .Press
+    }
+    .Some(vt.MouseEvent {
+        button: vt_mouse_button(kind, button),
+        action,
+        mods: vt.KeyMods.from_ui_bits(mods),
+        col: col.to_u64(),
+        row: row.to_u64(),
+    })
+}
+
+/// The `vt` button for a host mouse kind/button.
+pub fn vt_mouse_button(kind: u8, button: u8) -> vt.MouseButton {
+    if kind == terminal.MOUSE_SCROLL_UP { return .WheelUp }
+    if kind == terminal.MOUSE_SCROLL_DOWN { return .WheelDown }
+    if kind == terminal.MOUSE_SCROLL_LEFT { return .WheelLeft }
+    if kind == terminal.MOUSE_SCROLL_RIGHT { return .WheelRight }
+    match button {
+        0u8 => .Left,
+        1u8 => .Middle,
+        2u8 => .Right,
+        n => .Extra(if n >= 4u8 { n - 4u8 } else { 0u8 }),
+    }
+}
+
+/// The pasted text span of a paste event, resolved against the runtime's
+/// input bytes by the caller.
+pub fn paste_text(span: std.bytes.Span, raw: [u8]) -> str {
+    let start: u64 = span.off.to_u64()
+    let end: u64 = start + span.len.to_u64()
+    if end > raw.len() {
+        return ""
+    }
+    std.text.from_utf8_lossy(raw[start..end])
+}
+
+/// Routes one decoded host event.
+pub fn handle_event(mut a: App, ev: terminal.Event, raw: [u8], now: u64) -> Action {
+    match ev {
+        .Key { code, mods, kind, .. } => handle_key(mut a, code, mods, kind, now),
+        .Paste { span } => handle_paste(mut a, span, raw, now),
+        .Mouse { kind, button, col, row, mods: _, sub_x: _, sub_y: _ } => handle_mouse(mut a, kind, button, col.to_u64(), row.to_u64()),
+        .Resize { .. } => Action.Redraw,
+        _ => Action.None,
+    }
+}
+
+/// Handles one key event, dispatching on the current mode.
+pub fn handle_key(mut a: App, code: u32, mods: u8, kind: u8, now: u64) -> Action {
+    let allow_repeat: bool = (a.mode is .PtyType { .. }) && kind == terminal.KEY_REPEAT
+    if kind != terminal.KEY_PRESS && !allow_repeat {
+        return Action.None
+    }
+    if (mods & terminal.MOD_CTRL) != 0 && code == 'c' && !(a.mode is .PtyType { .. }) {
+        return Action.Quit
+    }
+    match a.mode {
+        .PtyType { ctrl_p_pending } => pty_key(mut a, code, mods, kind, ctrl_p_pending, now),
+        .Palette => palette_key(mut a, code, mods, kind),
+        .Prompt { kind: prompt } => prompt_key(mut a, code, mods, kind, prompt, now),
+        .Overlay { kind: overlay } => overlay_key(mut a, code, overlay),
+        .Normal => normal_key(mut a, code, mods, now),
+    }
+}
+
+/// Normal-mode single-key shortcuts, mirroring the Rust handler.
+fn normal_key(mut a: App, code: u32, mods: u8, now: u64) -> Action {
+    let ctrl: bool = (mods & terminal.MOD_CTRL) != 0
+    if ctrl && code == 'k' {
+        a.open_palette()
+        return Action.Redraw
+    }
+    if code == 'j' || code == terminal.KEY_DOWN {
+        a.select_next()
+        Action.Redraw
+    } else if code == 'k' || code == terminal.KEY_UP {
+        a.select_previous()
+        Action.Redraw
+    } else if (code == terminal.KEY_ENTER || code == 'i') && App.selected_is_alive_pty(a) {
+        a.vt.term.scroll(vt.ScrollTarget.Bottom)
+        a.vt.snap()
+        a.mode = Mode.PtyType { ctrl_p_pending: false }
+        Action.Redraw
+    } else if code == 'g' {
+        a.select_index(0u64)
+        Action.Redraw
+    } else if code == 'G' {
+        if a.jobs.len() > 0u64 {
+            a.select_index(a.jobs.len() - 1u64)
+        }
+        Action.Redraw
+    } else if code == 'b' {
+        a.show_rail = !a.show_rail
+        Action.Redraw
+    } else if code == ',' {
+        a.open_settings()
+        Action.Redraw
+    } else if code == 'n' {
+        a.open_prompt(PromptKind.NewJob)
+        Action.Redraw
+    } else if code == 'r' {
+        selected_exec(a, ExecKind.Restart)
+    } else if code == 's' {
+        selected_exec(a, ExecKind.Stop)
+    } else if code == 'K' {
+        selected_exec(a, ExecKind.Kill)
+    } else if code == 'l' {
+        a.log_filter = ""
+        a.log_scroll = 0u64
+        a.open_overlay(OverlayKind.LogsDiff)
+        selected_exec(a, ExecKind.Logs)
+    } else if code == 'c' {
+        let workspace: Option<str> = a.workspace_filter.clone()
+        Action.Exec(ExecCommand.Clean { workspace })
+    } else if code == '?' {
+        a.open_overlay(OverlayKind.Help)
+        Action.Redraw
+    } else if code == terminal.KEY_PAGE_UP {
+        a.scroll_stage(10i64)
+        Action.Redraw
+    } else if code == terminal.KEY_PAGE_DOWN {
+        a.scroll_stage(-10i64)
+        Action.Redraw
+    } else if code == ':' {
+        a.open_palette()
+        Action.Redraw
+    } else if code == terminal.KEY_ESCAPE {
+        a.toast = ""
+        Action.Redraw
+    } else if code == 'q' {
+        Action.Quit
+    } else {
+        Action.None
+    }
+}
+
+/// Which selected-job command a shortcut wants.
+@derive(std.Eq, Copy)
+enum ExecKind {
+    Restart,
+    Stop,
+    Kill,
+    Logs,
+}
+
+/// Runs `kind` against the selected job, or redraws when nothing is selected.
+fn selected_exec(a: App, kind: ExecKind) -> Action {
+    match a.selected_id() {
+        .Some(id) => match kind {
+            .Restart => Action.Exec(ExecCommand.Restart { id }),
+            .Stop => Action.Exec(ExecCommand.Stop { id }),
+            .Kill => Action.Exec(ExecCommand.Kill { id }),
+            .Logs => Action.Exec(ExecCommand.Logs { id }),
+        },
+        .None => Action.Redraw,
+    }
+}
+
+/// Palette keys: arrows move, enter runs, esc closes, anything else edits the
+/// fuzzy query.
+fn palette_key(mut a: App, code: u32, mods: u8, kind: u8) -> Action {
+    if code == terminal.KEY_ESCAPE {
+        a.close_modal()
+        return Action.Redraw
+    }
+    if code == terminal.KEY_DOWN {
+        a.palette_move(1i64)
+        return Action.Redraw
+    }
+    if code == terminal.KEY_UP {
+        a.palette_move(-1i64)
+        return Action.Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        let action: Option<PaletteAction> = a.palette_action()
+        a.close_modal()
+        return match action {
+            .Some(act) => execute_palette(mut a, act),
+            .None => Action.Redraw,
+        }
+    }
+    let _ = a.palette_input.handle_key(tui.KeyEvent { code, mods, kind })
+    let (col, _row) = a.palette_input.cursor_coords()
+    a.palette_caret_col = col.to_u32()
+    a.palette_index = 0u64
+    Action.Redraw
+}
+
+/// Runs one palette action.
+fn execute_palette(mut a: App, action: PaletteAction) -> Action {
+    match action {
+        .ViewDigest => {
+            a.open_overlay(OverlayKind.Digest)
+            match a.selected_id() {
+                .Some(id) => Action.Exec(ExecCommand.Digest { id }),
+                .None => Action.Redraw,
+            }
+        },
+        .SearchLogs => {
+            a.open_prompt(PromptKind.LogSearch)
+            Action.Redraw
+        },
+        .InspectJob => {
+            a.open_overlay(OverlayKind.Inspect)
+            Action.Redraw
+        },
+        .ExportLog => {
+            a.open_prompt(PromptKind.ExportPath)
+            Action.Redraw
+        },
+        .NewJob => {
+            a.open_prompt(PromptKind.NewJob)
+            Action.Redraw
+        },
+        .FilterWorkspace => {
+            a.open_prompt(PromptKind.WorkspaceFilter)
+            Action.Redraw
+        },
+        .RestartJob => selected_exec(a, ExecKind.Restart),
+        .StopJob => selected_exec(a, ExecKind.Stop),
+        .KillJob => selected_exec(a, ExecKind.Kill),
+        .CleanTerminated => {
+            let workspace: Option<str> = a.workspace_filter.clone()
+            Action.Exec(ExecCommand.Clean { workspace })
+        },
+        .ToggleSidebar => {
+            a.show_rail = !a.show_rail
+            Action.Redraw
+        },
+        .Settings => {
+            a.open_settings()
+            Action.Redraw
+        },
+    }
+}
+
+/// Prompt keys: enter applies, esc cancels, anything else edits.
+fn prompt_key(mut a: App, code: u32, mods: u8, kind: u8, prompt: PromptKind, now: u64) -> Action {
+    if code == terminal.KEY_ESCAPE {
+        a.close_modal()
+        return Action.Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        let value: str = a.prompt_input.text().trim().clone()
+        a.close_modal()
+        if value.len() == 0u64 {
+            return Action.Redraw
+        }
+        return apply_prompt(mut a, prompt, value, now)
+    }
+    let _ = a.prompt_input.handle_key(tui.KeyEvent { code, mods, kind })
+    let (col, _row) = a.prompt_input.cursor_coords()
+    a.prompt_caret_col = col.to_u32()
+    Action.Redraw
+}
+
+/// Applies a submitted prompt value.
+fn apply_prompt(mut a: App, prompt: PromptKind, value: str, now: u64) -> Action {
+    match prompt {
+        .NewJob => Action.Exec(ExecCommand.Run { cmdline: value.clone(), workspace: a.workspace_filter.clone(), pty: a.settings.default_pty }),
+        .ExportPath => match a.selected_id() {
+            .Some(id) => Action.Exec(ExecCommand.Export { id, path: value.clone() }),
+            .None => Action.Redraw,
+        },
+        .WorkspaceFilter => {
+            a.workspace_filter = if value == "-" { Option.None } else { Option.Some(value.clone()) }
+            a.set_toast("workspace filter updated", now)
+            Action.Redraw
+        },
+        .LogSearch => {
+            a.log_filter = value.clone()
+            a.log_scroll = 0u64
+            a.open_overlay(OverlayKind.LogsDiff)
+            match a.selected_id() {
+                .Some(id) => Action.Exec(ExecCommand.Logs { id }),
+                .None => Action.Redraw,
+            }
+        },
+    }
+}
+
+/// Overlay keys: settings cycle rows, logs scroll, the rest close.
+fn overlay_key(mut a: App, code: u32, overlay: OverlayKind) -> Action {
+    match overlay {
+        .Settings => {
+            if code == terminal.KEY_ESCAPE || code == ',' {
+                a.close_modal()
+                return Action.SaveSettings
+            }
+            if code == 'j' || code == terminal.KEY_DOWN {
+                a.settings_move(1i64)
+                return Action.Redraw
+            }
+            if code == 'k' || code == terminal.KEY_UP {
+                a.settings_move(-1i64)
+                return Action.Redraw
+            }
+            if code == 'h' || code == terminal.KEY_LEFT {
+                a.settings_cycle(false)
+                return Action.Redraw
+            }
+            if code == 'l' || code == terminal.KEY_RIGHT || code == ' ' || code == terminal.KEY_ENTER {
+                a.settings_cycle(true)
+                return Action.Redraw
+            }
+            Action.None
+        },
+        .LogsDiff => {
+            if code == terminal.KEY_ESCAPE || code == 'q' {
+                a.close_modal()
+            } else if code == 'j' || code == terminal.KEY_DOWN {
+                a.scroll_logs(-1i64)
+            } else if code == 'k' || code == terminal.KEY_UP {
+                a.scroll_logs(1i64)
+            } else if code == terminal.KEY_PAGE_DOWN {
+                a.scroll_logs(-10i64)
+            } else if code == terminal.KEY_PAGE_UP {
+                a.scroll_logs(10i64)
+            } else if code == 'g' {
+                a.log_scroll = a.log_lines.len()
+            } else if code == 'G' {
+                a.log_scroll = 0u64
+            }
+            Action.Redraw
+        },
+        .Digest | .Inspect | .Help => {
+            if code == terminal.KEY_ESCAPE || code == 'q' || code == terminal.KEY_ENTER {
+                a.close_modal()
+                Action.Redraw
+            } else {
+                Action.None
+            }
+        },
+    }
+}
+
+/// PTY typing: Ctrl+P is a prefix, Ctrl+P Ctrl+Q detaches, everything else is
+/// encoded by the embedded terminal's modes and sent to the job's stdin.
+fn pty_key(mut a: App, code: u32, mods: u8, kind: u8, pending: bool, now: u64) -> Action {
+    let ctrl: bool = (mods & terminal.MOD_CTRL) != 0
+    let is_ctrl_p: bool = ctrl && code == 'p'
+    let is_ctrl_q: bool = ctrl && code == 'q'
+    let job: Option<str> = a.selected_id()
+    if pending {
+        if is_ctrl_q {
+            a.mode = Mode.Normal
+            a.set_toast("detached — job still running", now)
+            return Action.Redraw
+        }
+        a.mode = Mode.PtyType { ctrl_p_pending: false }
+        let prefix: str = "\x10"
+        let encoded: str = encode_pty_key(a, code, mods, kind)
+        return send_pty(a, job, "${prefix}${encoded}")
+    }
+    if is_ctrl_p {
+        a.mode = Mode.PtyType { ctrl_p_pending: true }
+        return Action.Redraw
+    }
+    let encoded: str = encode_pty_key(a, code, mods, kind)
+    if encoded.len() == 0u64 {
+        return Action.None
+    }
+    send_pty(a, job, encoded)
+}
+
+/// Sends `text` to the selected job's stdin.
+fn send_pty(a: App, job: Option<str>, text: str) -> Action {
+    match job {
+        .Some(id) => Action.Exec(ExecCommand.Send { id: id.clone(), data: text.clone() }),
+        .None => Action.Redraw,
+    }
+}
+
+/// Encodes one host key with the embedded terminal's current modes.
+fn encode_pty_key(a: App, code: u32, mods: u8, kind: u8) -> str {
+    match vt_key_of(code, mods, kind) {
+        .Some(key) => {
+            let bytes: std.bytes.Bytes = a.vt.term.encode_key(key, vt.OptionAsAlt.None)
+            std.text.from_utf8_lossy(bytes.view_of())
+        }
+        .None => "",
+    }
+}
+
+/// Paste: into the PTY when typing, into the active text input otherwise.
+fn handle_paste(mut a: App, span: std.bytes.Span, raw: [u8], now: u64) -> Action {
+    let text: str = paste_text(span, raw)
+    match a.mode {
+        .PtyType { .. } => match vt.check_paste(text) {
+            .Safe => {
+                let job: Option<str> = a.selected_id()
+                let bytes: std.bytes.Bytes = a.vt.term.encode_paste(text)
+                send_pty(a, job, std.text.from_utf8_lossy(bytes.view_of()))
+            },
+            .Unsafe { .. } => {
+                a.set_toast("paste refused: control bytes", now)
+                Action.Redraw
+            },
+        },
+        .Palette => {
+            let _ = a.palette_input.paste(text)
+            let (col, _row) = a.palette_input.cursor_coords()
+            a.palette_caret_col = col.to_u32()
+            Action.Redraw
+        },
+        .Prompt { .. } => {
+            let _ = a.prompt_input.paste(text)
+            let (col, _row) = a.prompt_input.cursor_coords()
+            a.prompt_caret_col = col.to_u32()
+            Action.Redraw
+        },
+        _ => Action.None,
+    }
+}
+
+/// Mouse: rail clicks and wheel pick jobs, the stage wheels scroll, the logs
+/// overlay wheels its content.
+pub fn handle_mouse(mut a: App, kind: u8, button: u8, col: u64, row: u64) -> Action {
+    match a.mode {
+        .Overlay { kind: overlay_kind } => {
+            if overlay_kind is .LogsDiff {
+                if kind == terminal.MOUSE_SCROLL_UP {
+                    a.scroll_logs(3i64)
+                } else if kind == terminal.MOUSE_SCROLL_DOWN {
+                    a.scroll_logs(-3i64)
+                }
+                return Action.Redraw
+            }
+        },
+        _ => (),
+    }
+    let lay: Layout = layout(a.term_cols, a.term_rows, a.show_rail, a.settings.sidebar_width, a.settings.chrome)
+    if lay.has_rail && lay.rail.contains(col, row) {
+        if kind == terminal.MOUSE_PRESS && button == 0u8 {
+            let list_y: u64 = lay.rail_list.y.to_u64()
+            if row >= list_y && row < list_y + lay.rail_list.h.to_u64() {
+                let index: u64 = a.rail_offset + (row - list_y)
+                if index < a.jobs.len() {
+                    a.select_index(index)
+                }
+            }
+        } else if kind == terminal.MOUSE_SCROLL_UP {
+            a.select_previous()
+        } else if kind == terminal.MOUSE_SCROLL_DOWN {
+            a.select_next()
+        }
+        return Action.Redraw
+    }
+    if (a.mode is .Normal) && lay.stage_pty.contains(col, row) {
+        if kind == terminal.MOUSE_SCROLL_UP {
+            a.scroll_stage(3i64)
+        } else if kind == terminal.MOUSE_SCROLL_DOWN {
+            a.scroll_stage(-3i64)
+        }
+        return Action.Redraw
+    }
+    Action.None
+}

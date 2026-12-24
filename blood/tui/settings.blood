@@ -1,0 +1,441 @@
+namespace bgrun.tui
+
+/// How much chrome the TUI draws around its rail and stage.
+@derive(std.Eq, std.Show, Copy)
+pub enum ChromeStyle {
+    Rounded,
+    Minimal,
+    Borderless,
+}
+
+/// Number of `ChromeStyle` choices.
+pub const CHROME_COUNT: u64 = 3u64
+
+/// The chrome style at `index`, or `.None` past the end.
+pub fn ChromeStyle.from_index(index: u64) -> Option<ChromeStyle> {
+    match index {
+        0u64 => .Some(.Rounded),
+        1u64 => .Some(.Minimal),
+        2u64 => .Some(.Borderless),
+        _ => .None,
+    }
+}
+
+/// The human-readable label, exactly as the Rust `ChromeStyle::label`.
+pub fn ChromeStyle.label(c: ChromeStyle) -> str {
+    match c {
+        .Rounded => "Rounded cards",
+        .Minimal => "Minimal",
+        .Borderless => "Borderless",
+    }
+}
+
+/// The kebab-case settings-file name.
+pub fn ChromeStyle.slug(c: ChromeStyle) -> str {
+    match c {
+        .Rounded => "rounded",
+        .Minimal => "minimal",
+        .Borderless => "borderless",
+    }
+}
+
+/// Parses a settings-file chrome name.
+pub fn ChromeStyle.from_slug(slug: str) -> Option<ChromeStyle> {
+    let want: str = std.text.ascii_lower_str(slug.trim())
+    if want == "rounded" {
+        return .Some(.Rounded)
+    }
+    if want == "minimal" {
+        return .Some(.Minimal)
+    }
+    if want == "borderless" {
+        return .Some(.Borderless)
+    }
+    .None
+}
+
+/// The next (or previous) chrome style, wrapping around.
+pub fn ChromeStyle.next(c: ChromeStyle, forwards: bool) -> ChromeStyle {
+    let i: u64 = match c {
+        .Rounded => 0u64,
+        .Minimal => 1u64,
+        .Borderless => 2u64,
+    }
+    let next: u64 = if forwards {
+        (i + 1u64) % CHROME_COUNT
+    } else {
+        (i + CHROME_COUNT - 1u64) % CHROME_COUNT
+    }
+    match ChromeStyle.from_index(next) {
+        .Some(choice) => choice,
+        .None => .Rounded,
+    }
+}
+
+/// How the embedded viewport cursor is shown while not typing.
+@derive(std.Eq, std.Show, Copy)
+pub enum ViewCursor {
+    Hidden,
+    Dim,
+}
+
+/// Number of `ViewCursor` choices.
+pub const VIEW_CURSOR_COUNT: u64 = 2u64
+
+/// The cursor mode at `index`, or `.None` past the end.
+pub fn ViewCursor.from_index(index: u64) -> Option<ViewCursor> {
+    match index {
+        0u64 => .Some(.Hidden),
+        1u64 => .Some(.Dim),
+        _ => .None,
+    }
+}
+
+/// The human-readable label, exactly as the Rust `ViewCursor::label`.
+pub fn ViewCursor.label(c: ViewCursor) -> str {
+    match c {
+        .Hidden => "Hidden",
+        .Dim => "Dim",
+    }
+}
+
+/// The kebab-case settings-file name.
+pub fn ViewCursor.slug(c: ViewCursor) -> str {
+    match c {
+        .Hidden => "hidden",
+        .Dim => "dim",
+    }
+}
+
+/// Parses a settings-file cursor name.
+pub fn ViewCursor.from_slug(slug: str) -> Option<ViewCursor> {
+    let want: str = std.text.ascii_lower_str(slug.trim())
+    if want == "hidden" {
+        return .Some(.Hidden)
+    }
+    if want == "dim" {
+        return .Some(.Dim)
+    }
+    .None
+}
+
+/// The next (or previous) cursor mode, wrapping around.
+pub fn ViewCursor.next(c: ViewCursor, forwards: bool) -> ViewCursor {
+    let i: u64 = match c {
+        .Hidden => 0u64,
+        .Dim => 1u64,
+    }
+    let next: u64 = if forwards {
+        (i + 1u64) % VIEW_CURSOR_COUNT
+    } else {
+        (i + VIEW_CURSOR_COUNT - 1u64) % VIEW_CURSOR_COUNT
+    }
+    match ViewCursor.from_index(next) {
+        .Some(choice) => choice,
+        .None => .Hidden,
+    }
+}
+
+/// Persistent TUI preferences, mirroring the Rust `TuiSettings` defaults.
+@derive(std.Eq, Copy)
+pub struct TuiSettings {
+    pub theme: ThemeKind = ThemeKind.Terminal,
+    pub chrome: ChromeStyle = ChromeStyle.Rounded,
+    pub sidebar_width: u16 = 28u16,
+    pub default_pty: bool = true,
+    pub mouse: bool = true,
+    pub view_cursor: ViewCursor = ViewCursor.Hidden,
+    pub poll_ms: u64 = 1000u64,
+}
+
+/// The default settings (one field's default each).
+pub fn TuiSettings.default() -> TuiSettings {
+    TuiSettings {}
+}
+
+/// The sidebar widths the settings overlay cycles through.
+pub const SIDEBAR_WIDTHS: [u16; 3] = [24u16, 28u16, 34u16]
+
+/// The poll intervals the settings overlay cycles through.
+pub const POLL_CHOICES: [u64; 3] = [500u64, 1000u64, 2000u64]
+
+/// One row of the Settings overlay, in display order.
+@derive(std.Eq, std.Show, Copy)
+pub enum SettingsRow {
+    Theme,
+    Chrome,
+    SidebarWidth,
+    DefaultPty,
+    Mouse,
+    ViewCursor,
+    PollMs,
+}
+
+/// Number of settings rows.
+pub const SETTINGS_ROW_COUNT: u64 = 7u64
+
+/// The settings row at `index`, or `.None` past the end.
+pub fn SettingsRow.from_index(index: u64) -> Option<SettingsRow> {
+    match index {
+        0u64 => .Some(.Theme),
+        1u64 => .Some(.Chrome),
+        2u64 => .Some(.SidebarWidth),
+        3u64 => .Some(.DefaultPty),
+        4u64 => .Some(.Mouse),
+        5u64 => .Some(.ViewCursor),
+        6u64 => .Some(.PollMs),
+        _ => .None,
+    }
+}
+
+/// The human-readable label, exactly as the Rust `SettingsRow::label`.
+pub fn SettingsRow.label(row: SettingsRow) -> str {
+    match row {
+        .Theme => "Theme",
+        .Chrome => "Layout chrome",
+        .SidebarWidth => "Sidebar width",
+        .DefaultPty => "Default job I/O",
+        .Mouse => "Mouse support",
+        .ViewCursor => "Cursor in VIEW mode",
+        .PollMs => "Poll interval",
+    }
+}
+
+/// The next value in a `[u16; 3]` choice list (first match wins, modulo).
+priv fn cycle_u16(current: u16, choices: [u16; 3], forwards: bool) -> u16 {
+    let index: u64 = 0u64
+    for i in 0..3u64 {
+        if choices[i] == current {
+            index = i
+        }
+    }
+    let next: u64 = if forwards {
+        (index + 1u64) % 3u64
+    } else {
+        (index + 3u64 - 1u64) % 3u64
+    }
+    choices[next]
+}
+
+/// The next value in a `[u64; 3]` choice list (first match wins, modulo).
+priv fn cycle_u64(current: u64, choices: [u64; 3], forwards: bool) -> u64 {
+    let index: u64 = 0u64
+    for i in 0..3u64 {
+        if choices[i] == current {
+            index = i
+        }
+    }
+    let next: u64 = if forwards {
+        (index + 1u64) % 3u64
+    } else {
+        (index + 3u64 - 1u64) % 3u64
+    }
+    choices[next]
+}
+
+/// Moves `row`'s value one choice forward or backward, exactly like the Rust
+/// `TuiSettings::cycle`.
+pub fn TuiSettings.cycle(mut s: TuiSettings, row: SettingsRow, forwards: bool) {
+    match row {
+        .Theme => s.theme = ThemeKind.next(s.theme, forwards),
+        .Chrome => s.chrome = ChromeStyle.next(s.chrome, forwards),
+        .SidebarWidth => s.sidebar_width = cycle_u16(s.sidebar_width, SIDEBAR_WIDTHS, forwards),
+        .DefaultPty => s.default_pty = !s.default_pty,
+        .Mouse => s.mouse = !s.mouse,
+        .ViewCursor => s.view_cursor = ViewCursor.next(s.view_cursor, forwards),
+        .PollMs => s.poll_ms = cycle_u64(s.poll_ms, POLL_CHOICES, forwards),
+    }
+}
+
+/// The display value of `row`, exactly like the Rust `value_label`.
+pub fn TuiSettings.value_label(s: TuiSettings, row: SettingsRow) -> str {
+    match row {
+        .Theme => ThemeKind.label(s.theme),
+        .Chrome => ChromeStyle.label(s.chrome),
+        .SidebarWidth => "${s.sidebar_width} cols",
+        .DefaultPty => if s.default_pty { "PTY" } else { "Piped" },
+        .Mouse => if s.mouse { "Enabled" } else { "Disabled" },
+        .ViewCursor => ViewCursor.label(s.view_cursor),
+        .PollMs => "${s.poll_ms} ms",
+    }
+}
+
+// ── TOML persistence ────────────────────────────────────────────────────────
+
+/// A boolean as TOML text.
+priv fn bool_text(value: bool) -> str {
+    if value {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+/// `settings` as the TOML the Rust serde default emits (same keys and order).
+pub fn TuiSettings.to_toml(s: TuiSettings) -> str {
+    let out: str = ""
+    out.push("theme = \"${ThemeKind.slug(s.theme)}\"\n")
+    out.push("chrome = \"${ChromeStyle.slug(s.chrome)}\"\n")
+    out.push("sidebar_width = ${s.sidebar_width}\n")
+    out.push("default_pty = ${bool_text(s.default_pty)}\n")
+    out.push("mouse = ${bool_text(s.mouse)}\n")
+    out.push("view_cursor = \"${ViewCursor.slug(s.view_cursor)}\"\n")
+    out.push("poll_ms = ${s.poll_ms}\n")
+    out
+}
+
+/// Strips one pair of surrounding double quotes.
+priv fn strip_quotes(v: str) -> str {
+    if v.len() >= 2u64 && v.starts_with("\"") && v.ends_with("\"") {
+        v[1u64..v.len() - 1u64].clone()
+    } else {
+        v.clone()
+    }
+}
+
+/// Parses a TOML boolean.
+priv fn parse_bool(v: str) -> Option<bool> {
+    if v == "true" {
+        return .Some(true)
+    }
+    if v == "false" {
+        return .Some(false)
+    }
+    .None
+}
+
+/// Parses a TOML integer as `u16`.
+priv fn parse_u16(text: str) -> Option<u16> {
+    try {
+        .Some(std.num.parse_u16(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Parses a TOML integer as `u64`.
+priv fn parse_u64(text: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Parses TUI settings TOML, keeping defaults for missing keys.
+///
+/// Mirrors the Rust `toml::from_str(..).unwrap_or_default()`: a line that is
+/// not `key = value`, or a value a known key cannot parse, resets everything
+/// to the defaults. Unknown keys are ignored (serde's default behavior is to
+/// reject them, but being tolerant here only ever preserves more settings).
+pub fn TuiSettings.parse(text: str) -> TuiSettings {
+    let out: TuiSettings = TuiSettings {}
+    let lines: Vec<str> = std.text.lines(text)
+    for i in 0..lines.len() {
+        let line: str = lines[i].trim()
+        if line.len() == 0u64 || line.starts_with("#") {
+            continue
+        }
+        let eq: u64 = match std.text.find_sub_in(line, 0u64, line.len(), "=") {
+            .Some(at) => at,
+            .None => return TuiSettings {},
+        }
+        let key: str = line[0u64..eq].trim()
+        let raw: str = line[eq + 1u64..].trim()
+        let value: str = strip_quotes(raw)
+        match key {
+            "theme" => match ThemeKind.from_slug(value) {
+                .Some(v) => out.theme = v,
+                .None => return TuiSettings {},
+            },
+            "chrome" => match ChromeStyle.from_slug(value) {
+                .Some(v) => out.chrome = v,
+                .None => return TuiSettings {},
+            },
+            "sidebar_width" => match parse_u16(value) {
+                .Some(v) => out.sidebar_width = v,
+                .None => return TuiSettings {},
+            },
+            "default_pty" => match parse_bool(value) {
+                .Some(v) => out.default_pty = v,
+                .None => return TuiSettings {},
+            },
+            "mouse" => match parse_bool(value) {
+                .Some(v) => out.mouse = v,
+                .None => return TuiSettings {},
+            },
+            "view_cursor" => match ViewCursor.from_slug(value) {
+                .Some(v) => out.view_cursor = v,
+                .None => return TuiSettings {},
+            },
+            "poll_ms" => match parse_u64(value) {
+                .Some(v) => out.poll_ms = v,
+                .None => return TuiSettings {},
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Reads settings from `path`, falling back to the defaults when the file is
+/// missing, unreadable, or not valid UTF-8.
+pub fn load_from_path(path: str) -> TuiSettings needs { std.sys.Fs } {
+    try {
+        let text: str = std.sys.Fs.read_text(path)?
+        TuiSettings.parse(text)
+    } catch {
+        std.sys.IoError { .. } => TuiSettings {},
+        std.Malformed { .. } => TuiSettings {},
+    }
+}
+
+/// Writes `settings` to `path`, creating its directory first.
+pub fn save_to_path(path: str, settings: TuiSettings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if parent is .Some(dir) {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    std.sys.write_text(path, settings.to_toml())?
+}
+
+/// The user config directory: `$XDG_CONFIG_HOME`, else `$HOME/.config`.
+pub fn config_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(dir) => {
+            if dir.len() > 0u64 {
+                return dir
+            }
+        }
+        .None => (),
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(home) => std.path.join(home, ".config"),
+        .None => state_dir(),
+    }
+}
+
+/// The settings file: `<config>/bgrun/tui.toml`, falling back to the state
+/// directory when no config directory can be named.
+pub fn settings_path() -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(config_dir(), "bgrun"), "tui.toml")
+}
+
+/// `path` with the home directory abbreviated as `~`, for display.
+pub fn tilde_path(path: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(home) => {
+            if home.len() > 0u64 && path.starts_with(home) {
+                return "~${path[home.len()..]}"
+            }
+            path.clone()
+        }
+        .None => path.clone(),
+    }
+}

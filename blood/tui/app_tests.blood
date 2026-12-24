@@ -1,0 +1,272 @@
+namespace bgrun.tui
+
+// App tests: selection bookkeeping, palette/prompt/settings transitions, PTY
+// key encoding, and full-canvas rendering through a headless `tui.Runtime`.
+
+fn record(id: str, name: str, state: bgrun.proto.JobState, pty: bool) -> bgrun.proto.JobRecord {
+    bgrun.proto.JobRecord {
+        id: id.clone(),
+        name: .Some(name.clone()),
+        cmd: ["sh", "-c", "sleep 1"],
+        state,
+        started_at: "2026-01-01T00:00:00Z",
+        pty,
+    }
+}
+
+fn app_with_jobs() -> App {
+    let a: App = App.new(TuiSettings {}, 24u16, 80u16)
+    a.jobs.push(record("website-1234", "website-dev", .Ready, true))
+    a.jobs.push(record("worker-5678", "worker-queue", .Exited, false))
+    a.set_selected(.Some("website-1234"))
+    a
+}
+
+fn has_id(a: App, id: str) -> bool {
+    option_str_eq(App.selected_id(a), Option.Some(id.clone()))
+}
+
+/// Renders `a` at `cols` x `rows` and returns the painted grid text.
+fn capture(mut a: App, cols: u16, rows: u16) -> str {
+    let caps: terminal.Caps = terminal.caps_for_env("dumb", "", .None, .None, true)
+    let rt: tui.Runtime<u8> = tui.Runtime.new<u8>(cols, rows, ui.tokens.Theme.Dark, caps, tui.RunConfig {})
+    let lay: Layout = layout(cols, rows, a.show_rail, a.settings.sidebar_width, a.settings.chrome)
+    a.set_stage_size(lay.stage_pty.w, lay.stage_pty.h)
+    a.ensure_rail_visible(lay.rail_list.h.to_u64())
+    let _ = render_frame(mut rt, a, 0u64, lay)
+    rt.capture_text()
+}
+
+test "selection wraps and survives a refresh" {
+    let a: App = app_with_jobs()
+    a.select_next()
+    assert has_id(a, "worker-5678")
+    a.select_next()
+    assert has_id(a, "website-1234")
+    a.select_previous()
+    assert has_id(a, "worker-5678")
+    // Cleaning the earlier job keeps the selection.
+    let jobs: Vec<bgrun.proto.JobRecord> = Vec.new()
+    jobs.push(record("worker-5678", "worker-queue", .Exited, false))
+    a.apply_daemon_event(DaemonEvent.JobsUpdated(jobs), 0u64)
+    assert has_id(a, "worker-5678")
+    // Emptying the list clears it.
+    a.apply_daemon_event(DaemonEvent.JobsUpdated(Vec.new()), 0u64)
+    assert App.selected_id(a) is .None
+}
+
+test "stream kind follows pty and liveness" {
+    let a: App = app_with_jobs()
+    assert App.stream_kind(a) is .Some(.Pty)
+    a.select_next()
+    assert App.stream_kind(a) is .Some(.Logs)
+}
+
+test "palette filters by subsequence and includes settings" {
+    let a: App = app_with_jobs()
+    let all: u64 = App.palette_hits(a).len()
+    a.palette_input.set_text("kll")
+    let filtered: Vec<PaletteEntry> = App.palette_hits(a)
+    assert filtered.len() < all
+    let found_kill: bool = false
+    for i in 0..filtered.len() {
+        if filtered[i].label == "Kill job" {
+            found_kill = true
+        }
+    }
+    assert found_kill
+    a.palette_input.clear()
+    let full: Vec<PaletteEntry> = App.palette_hits(a)
+    let found_settings: bool = false
+    for i in 0..full.len() {
+        if full[i].label == "Settings" {
+            found_settings = true
+        }
+    }
+    assert found_settings
+}
+
+test "palette cursor clamps at both ends" {
+    assert move_index(0u64, -1i64, 3u64) == 0u64
+    assert move_index(0u64, 10i64, 3u64) == 2u64
+    assert move_index(2u64, -1i64, 3u64) == 1u64
+    assert move_index(5u64, 1i64, 0u64) == 0u64
+}
+
+test "prompt edits, submits and cancels" {
+    let a: App = app_with_jobs()
+    a.open_prompt(.NewJob)
+    let _ = handle_key(mut a, 'h', 0u8, terminal.KEY_PRESS, 0u64)
+    let _ = handle_key(mut a, 'i', 0u8, terminal.KEY_PRESS, 0u64)
+    assert a.prompt_input.text() == "hi"
+    let submitted: Action = handle_key(mut a, terminal.KEY_ENTER, 0u8, terminal.KEY_PRESS, 0u64)
+    match submitted {
+        .Exec(cmd) => match cmd {
+            .Run { cmdline, pty, .. } => {
+                assert cmdline == "hi"
+                assert pty
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    assert a.mode is .Normal
+    a.open_prompt(.WorkspaceFilter)
+    let _ = handle_key(mut a, 'x', 0u8, terminal.KEY_PRESS, 0u64)
+    let _ = handle_key(mut a, terminal.KEY_ESCAPE, 0u8, terminal.KEY_PRESS, 0u64)
+    assert a.mode is .Normal
+}
+
+test "workspace filter prompt applies or clears" {
+    let a: App = app_with_jobs()
+    a.open_prompt(.WorkspaceFilter)
+    a.prompt_input.set_text("api")
+    let _ = handle_key(mut a, terminal.KEY_ENTER, 0u8, terminal.KEY_PRESS, 0u64)
+    match a.workspace_filter {
+        .Some(ws) => assert ws == "api",
+        .None => assert false,
+    }
+    a.open_prompt(.WorkspaceFilter)
+    a.prompt_input.set_text("-")
+    let _ = handle_key(mut a, terminal.KEY_ENTER, 0u8, terminal.KEY_PRESS, 0u64)
+    assert a.workspace_filter is .None
+}
+
+test "settings overlay moves and cycles rows" {
+    let a: App = app_with_jobs()
+    a.open_settings()
+    let _ = handle_key(mut a, terminal.KEY_RIGHT, 0u8, terminal.KEY_PRESS, 0u64)
+    assert a.settings.theme is .Dark
+    let _ = handle_key(mut a, 'j', 0u8, terminal.KEY_PRESS, 0u64)
+    let _ = handle_key(mut a, ' ', 0u8, terminal.KEY_PRESS, 0u64)
+    assert a.settings.chrome is .Minimal
+    let saved: Action = handle_key(mut a, terminal.KEY_ESCAPE, 0u8, terminal.KEY_PRESS, 0u64)
+    assert saved is .SaveSettings
+    assert a.mode is .Normal
+}
+
+test "pty typing encodes keys through the embedded terminal" {
+    let a: App = app_with_jobs()
+    a.mode = Mode.PtyType { ctrl_p_pending: false }
+    let ctrl_c: Action = handle_key(mut a, 'c', terminal.MOD_CTRL, terminal.KEY_PRESS, 0u64)
+    match ctrl_c {
+        .Exec(cmd) => match cmd {
+            .Send { id, data } => {
+                assert id == "website-1234"
+                assert data == "\x03"
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let plain: Action = handle_key(mut a, 'a', 0u8, terminal.KEY_PRESS, 0u64)
+    match plain {
+        .Exec(.Send { data, .. }) => assert data == "a",
+        _ => assert false,
+    }
+}
+
+test "ctrl+p prefixes, flushes and detaches" {
+    let a: App = app_with_jobs()
+    a.mode = Mode.PtyType { ctrl_p_pending: false }
+    let pending: Action = handle_key(mut a, 'p', terminal.MOD_CTRL, terminal.KEY_PRESS, 0u64)
+    assert pending is .Redraw
+    match a.mode {
+        .PtyType { ctrl_p_pending } => assert ctrl_p_pending,
+        _ => assert false,
+    }
+    let flushed: Action = handle_key(mut a, 'a', 0u8, terminal.KEY_PRESS, 0u64)
+    match flushed {
+        .Exec(.Send { data, .. }) => assert data == "\x10a",
+        _ => assert false,
+    }
+    let _ = handle_key(mut a, 'p', terminal.MOD_CTRL, terminal.KEY_PRESS, 0u64)
+    let detached: Action = handle_key(mut a, 'q', terminal.MOD_CTRL, terminal.KEY_PRESS, 0u64)
+    assert detached is .Redraw
+    assert a.mode is .Normal
+}
+
+test "stage bytes land in the embedded terminal" {
+    let a: App = app_with_jobs()
+    a.feed_stage("\x1b[31mred\x1b[0m plain")
+    assert a.vt.snap.rows.len() >= 1u64
+    let text: str = capture(mut a, 100u16, 30u16)
+    assert std.text.contains(text, "red plain")
+}
+
+test "renders the rail, stage header and footer" {
+    let a: App = app_with_jobs()
+    let text: str = capture(mut a, 100u16, 30u16)
+    assert std.text.contains(text, "bgrun · jobs")
+    assert std.text.contains(text, "website-dev")
+    assert std.text.contains(text, "worker-queue")
+    assert std.text.contains(text, "pipe")
+    assert std.text.contains(text, "VIEW")
+    assert std.text.contains(text, "q quit")
+}
+
+test "rail collapses on narrow terminals" {
+    let a: App = app_with_jobs()
+    let lay: Layout = layout(50u16, 15u16, true, 28u16, .Rounded)
+    assert !lay.has_rail
+    assert lay.stage_pty.w >= 2u16
+    let text: str = capture(mut a, 50u16, 15u16)
+    assert text.len() > 0u64
+}
+
+test "every theme renders" {
+    let a: App = app_with_jobs()
+    for i in 0..THEME_COUNT {
+        match ThemeKind.from_index(i) {
+            .Some(kind) => {
+                a.settings.theme = kind
+                let text: str = capture(mut a, 100u16, 30u16)
+                assert std.text.contains(text, "website-dev")
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "overlays render" {
+    let a: App = app_with_jobs()
+    a.open_palette()
+    assert std.text.contains(capture(mut a, 100u16, 30u16), "Command Palette")
+    a.open_settings()
+    assert std.text.contains(capture(mut a, 100u16, 30u16), "Settings")
+    a.open_overlay(OverlayKind.Help)
+    assert std.text.contains(capture(mut a, 100u16, 30u16), "Help")
+    a.open_prompt(PromptKind.NewJob)
+    assert std.text.contains(capture(mut a, 100u16, 30u16), "New job")
+    a.open_overlay(OverlayKind.Inspect)
+    assert std.text.contains(capture(mut a, 100u16, 30u16), "website-dev")
+}
+
+test "mouse click selects the rail row under the pointer" {
+    let a: App = app_with_jobs()
+    a.select_index(0u64)
+    let lay: Layout = layout(100u16, 30u16, true, 28u16, .Rounded)
+    let row: u64 = lay.rail_list.y.to_u64() + 1u64
+    let action: Action = handle_mouse(mut a, terminal.MOUSE_PRESS, 0u8, lay.rail_list.x.to_u64(), row)
+    assert action is .Redraw
+    assert has_id(a, "worker-5678")
+}
+
+test "mouse wheel on the stage scrolls the viewport" {
+    let a: App = app_with_jobs()
+    for line in 0..40u64 {
+        a.feed_stage("line ${line}\r\n")
+    }
+    let lay: Layout = layout(100u16, 30u16, true, 28u16, .Rounded)
+    let before: u64 = a.vt.term.viewport_offset()
+    let _ = handle_mouse(mut a, terminal.MOUSE_SCROLL_UP, 0u8, lay.stage_pty.x.to_u64(), lay.stage_pty.y.to_u64())
+    assert a.vt.term.viewport_offset() >= before
+}
+
+test "footer shows a toast until it expires" {
+    let a: App = app_with_jobs()
+    a.set_toast("hello toast", 1000u64)
+    assert std.text.contains(capture(mut a, 100u16, 30u16), "hello toast")
+    a.expire_toast(1000u64 + 5_000_000_000u64)
+    assert a.toast.len() == 0u64
+}
