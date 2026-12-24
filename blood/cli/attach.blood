@@ -6,21 +6,25 @@ pub const ATTACH_ESCAPE_P: u8 = 0x10
 /// Ctrl+Q completes the detach chord.
 pub const ATTACH_ESCAPE_Q: u8 = 0x11
 
-/// Restores a terminal mode, ignoring failures (used from `defer`).
-pub fn restore_tty_quiet(fd: std.os.Fd, mode: std.sys.TtyMode) needs { std.sys.Tty } {
+/// Restores a terminal mode, reporting whether it succeeded (used from `defer`,
+/// where a failure must never escape teardown).
+pub fn restore_tty_quiet(fd: std.os.Fd, mode: std.sys.TtyMode) -> bool needs { std.sys.Tty } {
     try {
         std.sys.Tty.restore(fd, mode)?
+        true
     } catch {
-        std.sys.IoError { .. } => (),
+        std.sys.IoError { .. } => false,
     }
 }
 
-/// Closes a poller, ignoring failures (used from `defer`).
-pub fn close_poll_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+/// Closes a poller, reporting whether it succeeded (used from `defer`, where a
+/// failure must never escape teardown).
+pub fn close_poll_quiet(mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
     try {
         std.sys.Poll.close(mut poller)?
+        true
     } catch {
-        std.sys.IoError { .. } => (),
+        std.sys.IoError { .. } => false,
     }
 }
 
@@ -45,7 +49,7 @@ pub fn read_ack_line(mut client: DaemonClient) -> str needs { std.sys.Net } fail
 /// disconnects, stdin ends, or Ctrl+P Ctrl+Q is pressed.
 pub fn attach_pump(mut client: DaemonClient, in_fd: std.os.Fd) needs { std.sys.Stdio, std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
     let poller: std.sys.Poller = std.sys.Poll.open()?
-    defer { bgrun.cli.close_poll_quiet(mut poller) }
+    defer { let _ = bgrun.cli.close_poll_quiet(mut poller) }
 
     let in_token: std.sys.Token = std.sys.Token { raw: 0u64 }
     let sock_token: std.sys.Token = std.sys.Token { raw: 1u64 }
@@ -135,6 +139,6 @@ pub fn attach_cmd(id: str) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, 
     let in_fd: std.os.Fd = std.os.from_raw(0)
     defer { let _ = std.os.into_raw(move in_fd) }
     let mode: std.sys.TtyMode = std.sys.Tty.raw_mode(in_fd)?
-    defer { bgrun.cli.restore_tty_quiet(in_fd, mode) }
+    defer { let _ = bgrun.cli.restore_tty_quiet(in_fd, mode) }
     bgrun.cli.attach_pump(mut client, in_fd)?
 }

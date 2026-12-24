@@ -162,7 +162,7 @@ pub fn write_status(state_dir: str, job: bgrun.core.Job) needs { std.sys.Fs } fa
 pub fn persist_job(state: DaemonState, id: str) needs { std.sys.Fs } {
     match state.store.get(id) {
         .Some(job) => {
-            write_meta(state.state_dir, job.clone()) ?? ()
+            write_meta(state.state_dir, job) ?? ()
             write_status(state.state_dir, job) ?? ()
         }
         .None => (),
@@ -172,7 +172,7 @@ pub fn persist_job(state: DaemonState, id: str) needs { std.sys.Fs } {
 /// Writes both files for every registered job.
 pub fn persist_all(state: DaemonState) needs { std.sys.Fs } {
     for job in state.store.list_all() {
-        write_meta(state.state_dir, job.clone()) ?? ()
+        write_meta(state.state_dir, job) ?? ()
         write_status(state.state_dir, job) ?? ()
     }
 }
@@ -206,20 +206,20 @@ pub fn read_all_jobs(state_dir: str) -> Vec<bgrun.core.Job> needs { std.sys.Fs }
         } catch {
             std.json.Bad { at: _, field: _, expected: _, found: _ } => continue,
         }
-        let status_text: str = try {
-            std.sys.Fs.read_text(std.path.join(dir, "status.json"))?
+        let status_text: Option<str> = try {
+            Option.Some(std.sys.Fs.read_text(std.path.join(dir, "status.json"))?)
         } catch {
-            std.sys.IoError { kind: _, path: _ } => "",
-            std.Malformed { at: _ } => "",
+            // A missing or unreadable status file leaves the record's state defaults.
+            std.sys.IoError { kind: _, path: _ } => Option.None,
+            std.Malformed { at: _ } => Option.None,
         }
-        let status: Option<bgrun.proto.JobStatus> = if status_text.len() == 0 {
-            .None
-        } else {
-            try {
-                .Some(std.json.decode<bgrun.proto.JobStatus>(status_text)?)
+        let status: Option<bgrun.proto.JobStatus> = match status_text {
+            .Some(text) if text.len() > 0 => try {
+                .Some(std.json.decode<bgrun.proto.JobStatus>(text)?)
             } catch {
                 std.json.Bad { at: _, field: _, expected: _, found: _ } => .None,
-            }
+            },
+            _ => .None,
         }
         // A record whose timestamp does not parse is stale garbage.
         let valid_time: bool = try {

@@ -43,7 +43,7 @@ fn tick_orphans(
             let pid: u32 = st.adopted.get_str(id.clone()) ?? 0
             if pid == 0 || !process_alive(pid) {
                 let _ = st.adopted.remove(id.clone())
-                match st.store.get(id.clone()) {
+                match st.store.get(id) {
                     .Some(job) => {
                         if job.is_alive() {
                             job.exit_code = .Some(-1)

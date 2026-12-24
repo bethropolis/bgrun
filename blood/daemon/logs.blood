@@ -257,14 +257,10 @@ pub fn count_newlines_before(path: str, offset: u64) -> u64 needs { std.sys.Fs, 
     let remaining: u64 = offset
     let count: u64 = 0
     while remaining > 0 {
-        let want: u64 = std.num.min(remaining, 65536)
         let n: u64 = try {
             std.sys.Fs.read_some(fd, mut buf)?
         } catch {
-            err => {
-                let _ = err
-                break
-            }
+            std.sys.IoError { kind: _, path: _ } => break,
         }
         if n == 0 {
             break
@@ -311,7 +307,7 @@ pub fn filter_content(
     let lines: Vec<str> = std.text.lines(content)
     for i in 0..lines.len() {
         let parsed: ParsedLine = parse_log_line(lines[i])
-        if !stream_matches(parsed.stream, stream.clone()) {
+        if !stream_matches(parsed.stream, stream) {
             continue
         }
         match level {
@@ -346,7 +342,7 @@ pub fn read_rotated_tail(
     stream: Option<str>,
     level: Option<str>,
     filter: Option<regex.Matcher>,
-) -> Vec<bgrun.proto.LogLine> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+) -> Vec<bgrun.proto.LogLine> needs { std.sys.Fs, std.os.Libc } {
     let rotated: str = std.path.join(dir, "stdout.log.1")
     let size: u64 = file_size(rotated)
     if size == 0 {
@@ -371,7 +367,7 @@ pub fn diff_since(
     let path: str = bgrun.core.log_path(state_dir, id)
     let size: u64 = file_size(path)
     if cursor > size {
-        let lines: Vec<bgrun.proto.LogLine> = read_rotated_tail(dir, cursor, stream.clone(), level.clone(), filter.clone())?
+        let lines: Vec<bgrun.proto.LogLine> = read_rotated_tail(dir, cursor, stream, level, filter)
         let live: str = read_range(path, 0, size) ?? ""
         let new_base: u64 = std.text.lines(live).len()
         let mut_all: Vec<bgrun.proto.LogLine> = lines

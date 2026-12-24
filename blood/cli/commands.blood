@@ -64,11 +64,11 @@ pub fn print_topic_help(topic: Option<str>) -> () needs { std.sys.Stdio } fails 
 /// `bgrun.tui` exports its entry point. The daemon is already ensured, which
 /// is the part of the contract the CLI owns.
 pub fn run_tui_cmd() -> u8 needs {
-    std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio,
+    std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock,
     std.sys.Net, std.sys.Poll, std.tasks.Tasks,
     terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     std.os.Libc, std.os.ExitCleanup,
-} fails { bgrun.cli.CliError, std.sys.IoError } {
+} fails { bgrun.cli.CliError } {
     let socket: str = bgrun.cli.socket_path()
     bgrun.cli.ensure_daemon_running(socket)?
     bgrun.tui.run(bgrun.tui.RunOptions {
@@ -150,9 +150,9 @@ pub fn skill_cmd(command: bgrun.cli.SkillCommands) -> () needs { std.sys.Env, st
             let bases: Vec<str> = bgrun.cli.skill_targets(target, project)?
             for base in bases {
                 let dir: str = std.path.join(base, "bgrun")
-                bgrun.cli.ensure_dir(dir.clone())?
+                bgrun.cli.ensure_dir(dir)?
                 let skill_path: str = std.path.join(dir, "SKILL.md")
-                bgrun.cli.write_text(skill_path.clone(), bgrun.cli.SKILL_MD)?
+                bgrun.cli.write_text(skill_path, bgrun.cli.SKILL_MD)?
                 bgrun.cli.out_line("Installed skill to ${skill_path}")?
             }
         },
@@ -160,7 +160,7 @@ pub fn skill_cmd(command: bgrun.cli.SkillCommands) -> () needs { std.sys.Env, st
 }
 
 /// `bgrun completions` handling: scripts, man page, or live candidates.
-pub fn completions_cmd(active_ids: bool, workspaces: bool, shell: Option<str>, man: bool, json: bool) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+pub fn completions_cmd(active_ids: bool, workspaces: bool, shell: Option<str>, man: bool, json: bool) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
     if man {
         bgrun.cli.out(bgrun.cli.MAN_PAGE)?
         return

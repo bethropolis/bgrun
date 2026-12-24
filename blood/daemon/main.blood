@@ -142,26 +142,26 @@ fn run_daemon() -> u8 needs {
     let state_dir: str = bgrun.core.state_dir_or(
         std.sys.Env.var("XDG_DATA_HOME"),
         std.sys.Env.var("HOME"),
-        fallback.clone(),
+        fallback,
     )
     let socket_path: str = bgrun.core.socket_path_from(std.sys.Env.var("XDG_RUNTIME_DIR"), fallback)
     let idle_secs: u64 = idle_timeout_secs()
     let now: u64 = std.sys.Clock.now()
 
-    if !private_dir(state_dir.clone()) {
+    if !private_dir(state_dir) {
         std.sys.Stdio.eprintln("bgrun-daemon: cannot use state directory ${state_dir}")
         return 1
     }
-    if !private_dir(bgrun.core.jobs_dir(state_dir.clone())) {
+    if !private_dir(bgrun.core.jobs_dir(state_dir)) {
         std.sys.Stdio.eprintln("bgrun-daemon: cannot use jobs directory")
         return 1
     }
-    let socket_dir: str = std.path.parent_in(std.path.PathFlavor.Posix, socket_path.clone()) ?? state_dir.clone()
+    let socket_dir: str = std.path.parent_in(std.path.PathFlavor.Posix, socket_path) ?? state_dir
     if !private_dir(socket_dir) {
         std.sys.Stdio.eprintln("bgrun-daemon: cannot use socket directory")
         return 1
     }
-    match prepare_socket(socket_path.clone()) {
+    match prepare_socket(socket_path) {
         .Some(message) => {
             std.sys.Stdio.eprintln("bgrun-daemon: ${message}")
             return 1
@@ -170,10 +170,10 @@ fn run_daemon() -> u8 needs {
     }
 
     let pid_text: str = "${std.os.current_pid()}"
-    std.sys.Fs.write_atomic(bgrun.core.pidfile_path(state_dir.clone()), pid_text) ?? ()
+    std.sys.Fs.write_atomic(bgrun.core.pidfile_path(state_dir), pid_text) ?? ()
 
     let listener: std.os.Fd = try {
-        std.sys.Unix.listen(socket_path.clone(), 128)?
+        std.sys.Unix.listen(socket_path, 128)?
     } catch {
         std.sys.IoError { kind, path: _ } => {
             std.sys.Stdio.eprintln("bgrun-daemon: cannot listen on ${socket_path}: ${kind.message()}")
@@ -195,7 +195,7 @@ fn run_daemon() -> u8 needs {
     defer close_watcher(move watcher)
 
     let initial: DaemonState = DaemonState.new(state_dir.clone(), socket_path.clone(), now)
-    let loaded: Vec<bgrun.core.Job> = read_all_jobs(state_dir.clone()) ?? Vec.new()
+    let loaded: Vec<bgrun.core.Job> = read_all_jobs(state_dir) ?? Vec.new()
     for job in move loaded {
         initial.store.insert(job)
     }

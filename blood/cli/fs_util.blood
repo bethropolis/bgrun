@@ -5,10 +5,9 @@ pub fn ensure_dir(path: str) -> () needs { std.sys.Fs } fails { bgrun.cli.CliErr
     if path.is_empty() {
         return
     }
-    let parent: str = try {
-        std.path.parent(path)?
-    } catch {
-        std.NotFound { .. } => "",
+    let parent: str = match std.path.parent_view(path) {
+        .Some(value) => value.to_owned(),
+        .None => "",
     }
     if !parent.is_empty() && parent != path {
         bgrun.cli.ensure_dir(parent)?

@@ -20,7 +20,7 @@ test "tool registry entries are well formed" {
                     let seen: std.Set<str> = std.Set.new()
                     for i in 0..std.buf.len(items) {
                         let tool: std.json.Value = items.get(i)
-                        let name: str = bgrun.cli.member_str(tool.clone(), "name") ?? ""
+                        let name: str = bgrun.cli.member_str(tool, "name") ?? ""
                         assert !name.is_empty()
                         assert seen.insert(name)
                         match tool.get_view("inputSchema") {
@@ -146,9 +146,9 @@ test "list trimming drops heavy fields" {
         .List { items } => {
             assert std.buf.len(items) == 1u64
             let job: std.json.Value = items.get(0)
-            assert bgrun.cli.member_str(job.clone(), "env") is .None
-            assert bgrun.cli.member_str(job.clone(), "cwd") is .None
-            assert bgrun.cli.member_str(job.clone(), "cmd") == .Some("python -m server …")
+            assert bgrun.cli.member_str(job, "env") is .None
+            assert bgrun.cli.member_str(job, "cwd") is .None
+            assert bgrun.cli.member_str(job, "cmd") == .Some("python -m server …")
         }
         _ => assert false,
     }

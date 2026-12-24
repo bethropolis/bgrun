@@ -12,10 +12,9 @@ pub fn find_config(start: str) -> Option<str> needs { std.sys.Fs } {
         if bgrun.cli.path_exists(std.path.join(current, ".git")) {
             return Option.None
         }
-        let parent: str = try {
-            std.path.parent(current)?
-        } catch {
-            std.NotFound { .. } => "",
+        let parent: str = match std.path.parent_view(current) {
+            .Some(value) => value.to_owned(),
+            .None => "",
         }
         if parent.is_empty() || parent == current {
             return Option.None

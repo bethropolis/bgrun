@@ -33,7 +33,7 @@ pub fn build_checker(move strategy: bgrun.proto.ReadinessStrategy, job_dir: str)
             CheckerState {},
         ),
         .LogPatternRegex(pattern) => {
-            let matcher: Option<regex.Matcher> = compile_regex(pattern.clone())
+            let matcher: Option<regex.Matcher> = compile_regex(pattern)
             (
                 Checker.LogRegex { path, pattern },
                 CheckerState { offset: 0, matcher },
@@ -244,11 +244,14 @@ pub fn resolve_v4(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { st
     if host == "localhost" {
         return .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port))
     }
-    try {
-        let ip: std.sys.IpAddr = std.sys.IpAddr.parse(host)?
-        return .Some(std.sys.SocketAddr.from_ip(ip, port))
+    let parsed: Option<std.sys.IpAddr> = try {
+        Option.Some(std.sys.IpAddr.parse(host)?)
     } catch {
-        std.Malformed { at: _ } => (),
+        // Not a numeric address: fall through to the DNS path below.
+        std.Malformed { at: _ } => Option.None,
+    }
+    if parsed is .Some(ip) {
+        return .Some(std.sys.SocketAddr.from_ip(ip, port))
     }
     let addrs: Vec<str> = std.sys.Dns.resolve(host) ?? return .None
     for i in 0..addrs.len() {

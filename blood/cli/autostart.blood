@@ -20,7 +20,7 @@ pub fn ensure_daemon_running(socket: str) -> () needs { std.sys.Unix, std.sys.Fs
     let daemon_exe: str = std.path.join(exe_dir, "bgrun-daemon")
 
     let state: str = bgrun.cli.state_dir()
-    let log_path: str = bgrun.core.daemon_log_path(state.clone())
+    let log_path: str = bgrun.core.daemon_log_path(state)
     bgrun.cli.ensure_dir(state)?
 
     // Environment overlay: the inherited entries minus any existing
@@ -39,7 +39,7 @@ pub fn ensure_daemon_running(socket: str) -> () needs { std.sys.Unix, std.sys.Fs
     // gives it its own session and log, and the shell exits immediately.
     // (A direct spawn_io + IoChild.detach path would be preferable, but the
     // linear checker refuses the IoDetachError payload today.)
-    let quoted_exe: str = std.os.shell_quote(daemon_exe.clone())
+    let quoted_exe: str = std.os.shell_quote(daemon_exe)
     let quoted_log: str = std.os.shell_quote(log_path)
     let script: str = "setsid ${quoted_exe} >>${quoted_log} 2>&1 </dev/null &"
     let cmd: std.sys.Command = std.sys.Command {

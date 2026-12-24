@@ -137,10 +137,11 @@ test "piped and pty conflict is refused" {
     } catch {
         cli.Usage { .. } => Option.None,
     }
-    match parsed {
-        .None => (),
-        .Some(_) => assert false,
+    let refused: bool = match parsed {
+        .None => true,
+        .Some(_) => false,
     }
+    assert refused
 }
 
 test "flags after the first run operand belong to the child" {

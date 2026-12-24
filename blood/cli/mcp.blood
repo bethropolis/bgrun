@@ -179,7 +179,7 @@ pub fn build_command(name: str, arguments: std.json.Value) -> bgrun.proto.Comman
         return bgrun.proto.Command.List { workspace: bgrun.cli.member_str(arguments, "workspace") }
     }
     if name == "status" {
-        return bgrun.proto.Command.Status { id: bgrun.cli.require_str(arguments.clone(), "id")? }
+        return bgrun.proto.Command.Status { id: bgrun.cli.require_str(arguments, "id")? }
     }
     if name == "kill" {
         let args: bgrun.proto.KillArgs = try {
@@ -191,29 +191,29 @@ pub fn build_command(name: str, arguments: std.json.Value) -> bgrun.proto.Comman
     }
     if name == "stop" {
         return bgrun.proto.Command.Stop {
-            id: bgrun.cli.require_str(arguments.clone(), "id")?,
+            id: bgrun.cli.require_str(arguments, "id")?,
             timeout_ms: bgrun.cli.member_u64(arguments, "timeout_ms", 10000)?,
         }
     }
     if name == "restart" {
         return bgrun.proto.Command.Restart {
-            id: bgrun.cli.require_str(arguments.clone(), "id")?,
+            id: bgrun.cli.require_str(arguments, "id")?,
             timeout_ms: bgrun.cli.member_u64(arguments, "timeout_ms", 10000)?,
         }
     }
     if name == "tail" {
-        let digest: bool = bgrun.cli.member_bool(arguments.clone(), "digest", false)
-        let lines: u64 = match bgrun.cli.member_u64_opt(arguments.clone(), "lines")? {
+        let digest: bool = bgrun.cli.member_bool(arguments, "digest", false)
+        let lines: u64 = match bgrun.cli.member_u64_opt(arguments, "lines")? {
             .Some(n) => bgrun.cli.cap_lines(n),
             .None => if digest { 0u64 } else { 50u64 },
         }
         return bgrun.proto.Command.Tail(bgrun.proto.TailArgs {
-            id: bgrun.cli.require_str(arguments.clone(), "id")?,
+            id: bgrun.cli.require_str(arguments, "id")?,
             lines,
             digest,
-            level: bgrun.cli.member_str(arguments.clone(), "level"),
-            strip_ansi: bgrun.cli.member_bool(arguments.clone(), "strip_ansi", false),
-            stream: bgrun.cli.member_str(arguments.clone(), "stream"),
+            level: bgrun.cli.member_str(arguments, "level"),
+            strip_ansi: bgrun.cli.member_bool(arguments, "strip_ansi", false),
+            stream: bgrun.cli.member_str(arguments, "stream"),
             cursor: Option.None,
             follow: false,
             filter_regex: bgrun.cli.member_str(arguments, "filter_regex"),
@@ -221,25 +221,25 @@ pub fn build_command(name: str, arguments: std.json.Value) -> bgrun.proto.Comman
     }
     if name == "diff" {
         return bgrun.proto.Command.Diff {
-            id: bgrun.cli.require_str(arguments.clone(), "id")?,
-            lines: match bgrun.cli.member_u64_opt(arguments.clone(), "lines")? {
+            id: bgrun.cli.require_str(arguments, "id")?,
+            lines: match bgrun.cli.member_u64_opt(arguments, "lines")? {
                 .Some(n) => .Some(bgrun.cli.cap_lines(n)),
                 .None => Option.None,
             },
-            strip_ansi: bgrun.cli.member_bool(arguments.clone(), "strip_ansi", false),
-            stream: bgrun.cli.member_str(arguments.clone(), "stream"),
+            strip_ansi: bgrun.cli.member_bool(arguments, "strip_ansi", false),
+            stream: bgrun.cli.member_str(arguments, "stream"),
             filter_regex: bgrun.cli.member_str(arguments, "filter_regex"),
         }
     }
     if name == "wait" {
         return bgrun.proto.Command.Wait {
-            id: bgrun.cli.require_str(arguments.clone(), "id")?,
+            id: bgrun.cli.require_str(arguments, "id")?,
             timeout_ms: bgrun.cli.member_u64(arguments, "timeout_ms", 60000)?,
         }
     }
     if name == "send" {
         return bgrun.proto.Command.Send {
-            id: bgrun.cli.require_str(arguments.clone(), "id")?,
+            id: bgrun.cli.require_str(arguments, "id")?,
             data: bgrun.cli.require_str(arguments, "data")?,
         }
     }
@@ -260,16 +260,16 @@ pub fn build_command(name: str, arguments: std.json.Value) -> bgrun.proto.Comman
     }
     if name == "expect" {
         return bgrun.proto.Command.Expect {
-            id: bgrun.cli.require_str(arguments.clone(), "id")?,
-            pattern: bgrun.cli.require_str(arguments.clone(), "pattern")?,
-            is_regex: bgrun.cli.member_bool(arguments.clone(), "is_regex", false),
+            id: bgrun.cli.require_str(arguments, "id")?,
+            pattern: bgrun.cli.require_str(arguments, "pattern")?,
+            is_regex: bgrun.cli.member_bool(arguments, "is_regex", false),
             timeout_ms: bgrun.cli.member_u64(arguments, "timeout_ms", 60000)?,
         }
     }
     if name == "screen" {
         return bgrun.proto.Command.Screen {
-            id: bgrun.cli.require_str(arguments.clone(), "id")?,
-            lines: bgrun.cli.cap_lines(bgrun.cli.member_u64(arguments.clone(), "lines", 20)?),
+            id: bgrun.cli.require_str(arguments, "id")?,
+            lines: bgrun.cli.cap_lines(bgrun.cli.member_u64(arguments, "lines", 20)?),
             strip_ansi: bgrun.cli.member_bool(arguments, "strip_ansi", false),
         }
     }
@@ -348,10 +348,10 @@ pub fn summarize_cmd(move cmd: Option<std.json.Value>) -> std.json.Value {
 /// One trimmed `list` entry.
 pub fn trim_job(job: std.json.Value) -> std.json.Value {
     let out: std.json.ObjectBuilder = std.json.object()
-    out.push("id", bgrun.cli.value_or_null(job.clone(), "id"))
-    out.push("name", bgrun.cli.value_or_null(job.clone(), "name"))
-    out.push("state", bgrun.cli.value_or_null(job.clone(), "state"))
-    out.push("pid", bgrun.cli.value_or_null(job.clone(), "pid"))
+    out.push("id", bgrun.cli.value_or_null(job, "id"))
+    out.push("name", bgrun.cli.value_or_null(job, "name"))
+    out.push("state", bgrun.cli.value_or_null(job, "state"))
+    out.push("pid", bgrun.cli.value_or_null(job, "pid"))
     out.push("cmd", bgrun.cli.summarize_cmd(match job.get_view("cmd") {
         .Some(member) => .Some(member.to_owned()),
         .None => Option.None,
@@ -393,14 +393,14 @@ pub fn similar_job_names(query: str, jobs: std.json.Value) -> Vec<str> {
             let fuzzy: Vec<str> = Vec.new()
             for ji in 0..std.buf.len(items) {
                 let job: std.json.Value = items.get(ji)
-                let name: str = bgrun.cli.member_str(job.clone(), "name") ?? ""
+                let name: str = bgrun.cli.member_str(job, "name") ?? ""
                 let id: str = bgrun.cli.member_str(job, "id") ?? ""
                 let handle: str = if name.is_empty() {
                     "id ${bgrun.cli.short_id(id)}"
                 } else {
                     name.clone()
                 }
-                if std.text.contains(std.text.lower(name), query_lower.clone()) {
+                if std.text.contains(std.text.lower(name), query_lower) {
                     exact.push(handle)
                 } else if std.text.starts_with(id, query) {
                     prefix.push(handle)
@@ -450,8 +450,8 @@ pub fn execute_tool(name: str, command: bgrun.proto.Command, arguments: std.json
 /// The body of `execute_tool` once a client exists. Early returns are fine:
 /// the caller always closes the client afterwards.
 pub fn execute_with_client(mut client: DaemonClient, name: str, command: bgrun.proto.Command, arguments: std.json.Value) -> ToolOutcome needs { std.sys.Net, std.sys.Random } {
-    let query_id: Option<str> = bgrun.cli.command_job_id(command.clone())
-    let command_json: Option<str> = bgrun.cli.readiness_command_json(command.clone())
+    let query_id: Option<str> = bgrun.cli.command_job_id(command)
+    let command_json: Option<str> = bgrun.cli.readiness_command_json(command)
     let data: std.json.Value = try {
         match command_json {
             .Some(text) => bgrun.cli.rpc_raw(mut client, text)?,
@@ -466,8 +466,8 @@ pub fn execute_with_client(mut client: DaemonClient, name: str, command: bgrun.p
     }
 
     let shaped: std.json.Value = data
-    if name == "run" && bgrun.cli.member_bool(arguments.clone(), "wait", false) {
-        let id: Option<str> = bgrun.cli.member_str(shaped.clone(), "id")
+    if name == "run" && bgrun.cli.member_bool(arguments, "wait", false) {
+        let id: Option<str> = bgrun.cli.member_str(shaped, "id")
         match id {
             .Some(job_id) => {
                 let timeout_ms: u64 = bgrun.cli.member_u64(arguments, "wait_timeout_ms", 60000) ?? 60000u64
@@ -601,16 +601,16 @@ pub fn handle_frame(frame: str) -> Option<str> needs { std.sys.Env, std.sys.Unix
     if !request.is_object() {
         return .Some(bgrun.cli.rpc_error(std.json.Value.Null, -32700, "parse error: expected a JSON-RPC object"))
     }
-    let id: std.json.Value = bgrun.cli.value_or_null(request.clone(), "id")
+    let id: std.json.Value = bgrun.cli.value_or_null(request, "id")
     let has_id: bool = request.get_view("id") is .Some(_) && !id.is_null()
     if !has_id {
         return Option.None
     }
-    let jsonrpc: str = bgrun.cli.member_str(request.clone(), "jsonrpc") ?? ""
+    let jsonrpc: str = bgrun.cli.member_str(request, "jsonrpc") ?? ""
     if jsonrpc != "2.0" {
         return .Some(bgrun.cli.rpc_error(id, -32600, "unsupported jsonrpc version: ${jsonrpc}"))
     }
-    let method: str = bgrun.cli.member_str(request.clone(), "method") ?? ""
+    let method: str = bgrun.cli.member_str(request, "method") ?? ""
     let params: std.json.Value = bgrun.cli.value_or_null(request, "params")
     if method == "initialize" {
         return .Some(bgrun.cli.rpc_ok(id, bgrun.cli.initialize_result(params)))
@@ -624,6 +624,16 @@ pub fn handle_frame(frame: str) -> Option<str> needs { std.sys.Env, std.sys.Unix
             bgrun.cli.tools_result()?
         } catch {
             std.json.Bad { .. } => return .Some(bgrun.cli.rpc_error(id, -32603, "tool registry is not valid JSON")),
+        }
+        // Refuse to serve a registry with no named tools: clients would see an
+        // empty tool list and have nothing to call.
+        let names: Vec<str> = try {
+            bgrun.cli.tool_names()?
+        } catch {
+            std.json.Bad { .. } => return .Some(bgrun.cli.rpc_error(id, -32603, "tool registry is not valid JSON")),
+        }
+        if names.is_empty() {
+            return .Some(bgrun.cli.rpc_error(id, -32603, "tool registry is empty"))
         }
         return .Some(bgrun.cli.rpc_ok(id, result))
     }
@@ -640,7 +650,7 @@ pub fn handle_frame(frame: str) -> Option<str> needs { std.sys.Env, std.sys.Unix
 /// Handles `tools/call`: argument errors are -32602, daemon failures are
 /// tool results with `isError: true`.
 pub fn call_tool(id: std.json.Value, params: std.json.Value) -> str needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
-    let name: str = match bgrun.cli.member_str(params.clone(), "name") {
+    let name: str = match bgrun.cli.member_str(params, "name") {
         .Some(value) => value,
         .None => return bgrun.cli.rpc_error(id, -32602, "tools/call requires a tool name"),
     }
@@ -652,7 +662,7 @@ pub fn call_tool(id: std.json.Value, params: std.json.Value) -> str needs { std.
         }
     }
     let command: bgrun.proto.Command = try {
-        bgrun.cli.build_command(name.clone(), arguments.clone())?
+        bgrun.cli.build_command(name, arguments)?
     } catch {
         bgrun.cli.ToolError { message } => return bgrun.cli.rpc_error(id, -32602, message),
     }
