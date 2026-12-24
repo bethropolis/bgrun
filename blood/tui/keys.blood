@@ -125,6 +125,14 @@ pub fn handle_event(mut a: App, ev: terminal.Event, raw: [u8], now: u64) -> Acti
         .Paste { span } => handle_paste(mut a, span, raw, now),
         .Mouse { kind, button, col, row, mods: _, sub_x: _, sub_y: _ } => handle_mouse(mut a, kind, button, col.to_u64(), row.to_u64()),
         .Resize { .. } => Action.Redraw,
+        .Background { light, rgb: _ } => {
+            if a.terminal_light != light {
+                a.terminal_light = light
+                a.dirty = true
+                return Action.Redraw
+            }
+            Action.None
+        },
         _ => Action.None,
     }
 }

@@ -60,6 +60,32 @@ test "terminal theme keeps the terminal's colors" {
     assert terminal.attr_has(t.selection.attr, terminal.ATTR_BOLD)
 }
 
+test "terminal theme adapts muted text to a light background" {
+    let dark: Theme = Theme.new(.Terminal)
+    let light: Theme = Theme.for_terminal(.Terminal, true)
+    assert dark.bg is terminal.Color.Default
+    assert light.bg is terminal.Color.Default
+    assert dark.fg is terminal.Color.Default
+    assert light.fg is terminal.Color.Default
+    assert dark.fg_subtle == terminal.ansi(7u8)
+    assert light.fg_subtle == terminal.ansi(8u8)
+    assert light.accent == terminal.ansi(6u8)
+    assert light.selection == dark.selection
+    assert terminal.attr_has(light.selection.attr, terminal.ATTR_REVERSE)
+}
+
+test "light ground also selects the light tui base theme" {
+    let depth: terminal.ColorDepth = terminal.ColorDepth.Truecolor
+    let light: tui.Theme = Theme.to_tui_for(.Terminal, depth, true)
+    let dark: tui.Theme = Theme.to_tui_for(.Terminal, depth, false)
+    assert light.mode is ui.tokens.Theme.Light
+    assert dark.mode is ui.tokens.Theme.Dark
+    assert light.base == tui.Color.default()
+    assert dark.base == tui.Color.default()
+    let opaque_light: tui.Theme = Theme.to_tui_for(.Dark, depth, true)
+    assert opaque_light.mode is ui.tokens.Theme.Dark
+}
+
 test "theme roles resolve from the palette" {
     let t: Theme = Theme.new(.Dark)
     assert t.border_focus == t.accent

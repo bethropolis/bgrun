@@ -93,8 +93,11 @@ regex.
 
 `bgrun tui` runs a full-screen interface on `pkg/tui` + `pkg/vt`: job rail,
 embedded terminal stage, log view, command palette, settings overlay, themes,
-and mouse support. Settings live in `$XDG_CONFIG_HOME/bgrun/tui.toml`. Quitting
-the TUI leaves the daemon and all jobs running.
+and mouse support. The default theme (`terminal`) inherits the terminal's
+default foreground/background, transparency, and ANSI palette, and uses the
+OSC 11 / DEC 2031 background report to adapt muted text to light backgrounds.
+Settings live in `$XDG_CONFIG_HOME/bgrun/tui.toml`. Quitting the TUI leaves the
+daemon and all jobs running.
 
 ## Build and test
 
@@ -104,7 +107,7 @@ packages pinned by `package.lock`.
 ```sh
 ./build.sh          # check + test + build both binaries
 blood check
-blood test          # 276 tests
+blood test          # 280 tests
 blood lint
 ```
 

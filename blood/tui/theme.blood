@@ -300,18 +300,38 @@ priv fn ansi_palette(
     }
 }
 
-/// The palette of `kind`. `Terminal` and `HighContrast` use the terminal's own
-/// colors (ANSI slots) like the Rust theme; everything else is truecolor.
-pub fn Palette.of(kind: ThemeKind) -> Palette {
-    match kind {
-        .Terminal => ansi_palette(
+/// The dynamic terminal palette. On dark terminals bright black/white give
+/// the muted hierarchy; on light terminals ANSI 7 (white) is too close to the
+/// background, so every muted role uses bright black instead. Base and popup
+/// surfaces stay `Default` so the terminal's own background, transparency,
+/// and light/dark switch show through.
+pub fn Palette.terminal(light: bool) -> Palette {
+    if light {
+        ansi_palette(
+            terminal.ansi(8u8),
+            terminal.ansi(8u8),
+            terminal.ansi(6u8),
+            terminal.ansi(2u8),
+            terminal.ansi(3u8),
+            terminal.ansi(1u8),
+        )
+    } else {
+        ansi_palette(
             terminal.ansi(8u8),
             terminal.ansi(7u8),
             terminal.ansi(6u8),
             terminal.ansi(2u8),
             terminal.ansi(3u8),
             terminal.ansi(1u8),
-        ),
+        )
+    }
+}
+
+/// The palette of `kind`. `Terminal` and `HighContrast` use the terminal's own
+/// colors (ANSI slots) like the Rust theme; everything else is truecolor.
+pub fn Palette.of(kind: ThemeKind) -> Palette {
+    match kind {
+        .Terminal => Palette.terminal(false),
         .HighContrast => ansi_palette(
             terminal.ansi(15u8),
             terminal.ansi(7u8),
@@ -715,11 +735,10 @@ pub fn Palette.of(kind: ThemeKind) -> Palette {
     }
 }
 
-/// Resolves `kind` into role colors and a selection style, mirroring
-/// `Theme::new`: dynamic themes reverse the terminal's own colors, opaque
-/// ones select with their palette's selection pair plus bold.
-pub fn Theme.new(kind: ThemeKind) -> Theme {
-    let p: Palette = Palette.of(kind)
+/// Resolves a palette into role colors and a selection style. Dynamic themes
+/// reverse the terminal's own colors; opaque ones select with their palette's
+/// selection pair plus bold.
+pub fn Theme.of_palette(kind: ThemeKind, p: Palette) -> Theme {
     let selection: terminal.Style = match kind {
         .Terminal | .HighContrast => terminal.Style {
             fg: terminal.Color.Default,
@@ -746,6 +765,22 @@ pub fn Theme.new(kind: ThemeKind) -> Theme {
         err: p.err,
         selection,
     }
+}
+
+/// Resolves `kind` into role colors and a selection style, mirroring
+/// `Theme::new`: dynamic themes reverse the terminal's own colors, opaque
+/// ones select with their palette's selection pair plus bold.
+pub fn Theme.new(kind: ThemeKind) -> Theme {
+    Theme.of_palette(kind, Palette.of(kind))
+}
+
+/// Resolves `kind` for the current terminal background. Only `Terminal`
+/// depends on the detected light/dark ground; opaque themes are unchanged.
+pub fn Theme.for_terminal(kind: ThemeKind, light: bool) -> Theme {
+    if kind is .Terminal {
+        return Theme.of_palette(kind, Palette.terminal(light))
+    }
+    Theme.new(kind)
 }
 
 /// The base canvas style: theme foreground on theme background.
@@ -791,12 +826,19 @@ pub fn to_tui_ink_bold(c: terminal.Color) -> tui.InkPen {
 /// bgrun's theme as a `tui.Theme` for `Runtime.set_theme`, keeping the
 /// runtime's resolved base and overriding every role bgrun owns.
 pub fn Theme.to_tui(kind: ThemeKind, depth: terminal.ColorDepth) -> tui.Theme {
-    let base: tui.Theme = if ThemeKind.is_light(kind) {
+    Theme.to_tui_for(kind, depth, false)
+}
+
+/// `Theme.to_tui`, taking the detected terminal ground into account for the
+/// dynamic theme.
+pub fn Theme.to_tui_for(kind: ThemeKind, depth: terminal.ColorDepth, light: bool) -> tui.Theme {
+    let use_light: bool = ThemeKind.is_light(kind) || (kind is .Terminal && light)
+    let base: tui.Theme = if use_light {
         tui.Theme.light(depth)
     } else {
         tui.Theme.dark(depth)
     }
-    let t: Theme = Theme.new(kind)
+    let t: Theme = Theme.for_terminal(kind, light)
     tui.Theme {
         sunken: to_tui_color(t.bg),
         base: to_tui_color(t.bg),

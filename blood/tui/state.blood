@@ -140,6 +140,8 @@ pub struct App {
     pub log_lines: Vec<str> = Vec.new(),
     pub log_scroll: u64 = 0u64,
     pub log_filter: str = "",
+    /// Whether the terminal reported a light background (OSC 11 / DEC 2031).
+    pub terminal_light: bool = false,
     pub digest: Option<bgrun.proto.LogDigest> = Option.None,
     pub toast: str = "",
     pub toast_at: u64 = 0u64,

@@ -59,8 +59,8 @@ pub fn run(options: RunOptions) -> u8 needs {
     let caps: terminal.Caps = terminal.caps_from_env()
     let rt: tui.Runtime<u8> = tui.Runtime.new<u8>(ws.ws_col, ws.ws_row, ui.tokens.Theme.Dark, caps, cfg)
     rt.note_host_size(ws)
-    rt.set_theme(Theme.to_tui(settings.theme, caps.color))
     let app: App = App.new(settings, ws.ws_row, ws.ws_col)
+    rt.set_theme(Theme.to_tui_for(app.settings.theme, caps.color, app.terminal_light))
     app.settings_label = tilde_path(settings_file)
     app.workspace_filter = options.workspace.clone()
     let wch: terminal.WakeChannel = terminal.WakeChannel.open()
@@ -75,6 +75,8 @@ pub fn run(options: RunOptions) -> u8 needs {
     let code: u8 = 0u8
     let _ = poll_tx.send(PollCmd.Workspace(app.workspace_filter.clone()))
     let _ = poll_tx.send(PollCmd.PollMs(app.settings.poll_ms))
+    let last_theme: ThemeKind = app.settings.theme
+    let last_light: bool = app.terminal_light
     scope {
         let poller_task = fork { poller(socket, tx, poll_tx, waker, stop) }
         let exec_task = fork { executor(socket, exec_tx, tx, waker, stop) }
@@ -104,6 +106,12 @@ pub fn run(options: RunOptions) -> u8 needs {
             app.expire_toast(host.now())
             if app.should_quit {
                 break
+            }
+            if app.settings.theme != last_theme || app.terminal_light != last_light {
+                last_theme = app.settings.theme
+                last_light = app.terminal_light
+                rt.set_theme(Theme.to_tui_for(app.settings.theme, caps.color, last_light))
+                app.dirty = true
             }
             let lay: Layout = layout(app.term_cols, app.term_rows, app.show_rail, app.settings.sidebar_width, app.settings.chrome)
             app.set_stage_size(lay.stage_pty.w, lay.stage_pty.h)

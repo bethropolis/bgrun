@@ -329,7 +329,8 @@ pub fn state_glyph(state: bgrun.proto.JobState, t: Theme) -> (str, terminal.Colo
 // ── the frame ──────────────────────────────────────────────────────────────
 
 /// Paints one complete frame into the canvas grid.
-pub fn paint(mut g: terminal.Grid, a: App, area: ui.tokens.Area, lay: Layout) {    let t: Theme = Theme.new(a.settings.theme)
+pub fn paint(mut g: terminal.Grid, a: App, area: ui.tokens.Area, lay: Layout) {
+    let t: Theme = Theme.for_terminal(a.settings.theme, a.terminal_light)
     let base: terminal.Style = Theme.base_style(t)
     terminal.clear_rect(mut g, area, base)
     if lay.has_rail {

@@ -186,6 +186,19 @@ test "ctrl+p prefixes, flushes and detaches" {
     assert a.mode is .Normal
 }
 
+test "terminal background report flips the dynamic theme" {
+    let a: App = app_with_jobs()
+    assert !a.terminal_light
+    let action: Action = handle_event(mut a, terminal.Event.Background { light: true, rgb: .Some(0xffffffu32) }, [], 0u64)
+    assert action is .Redraw
+    assert a.terminal_light
+    let again: Action = handle_event(mut a, terminal.Event.Background { light: true, rgb: .Some(0xffffffu32) }, [], 0u64)
+    assert again is .None
+    let back: Action = handle_event(mut a, terminal.Event.Background { light: false, rgb: .Some(0x242424u32) }, [], 0u64)
+    assert back is .Redraw
+    assert !a.terminal_light
+}
+
 test "stage bytes land in the embedded terminal" {
     let a: App = app_with_jobs()
     a.feed_stage("\x1b[31mred\x1b[0m plain")
@@ -269,4 +282,16 @@ test "footer shows a toast until it expires" {
     assert std.text.contains(capture(mut a, 100u16, 30u16), "hello toast")
     a.expire_toast(1000u64 + 5_000_000_000u64)
     assert a.toast.len() == 0u64
+}
+
+test "osc 11 background reply reaches the app through the runtime" {
+    let caps: terminal.Caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .None, false)
+    let rt: tui.Runtime<u8> = tui.Runtime.new<u8>(80u16, 24u16, ui.tokens.Theme.Dark, caps, tui.RunConfig {})
+    let events: Vec<terminal.Event> = Vec.new()
+    rt.step_host_bytes("\x1b]11;rgb:ffff/ffff/ffff\x1b\\", false, 0u64, mut events)
+    assert events.len() == 1u64
+    let a: App = app_with_jobs()
+    let action: Action = handle_event(mut a, events[0u64], [], 0u64)
+    assert action is .Redraw
+    assert a.terminal_light
 }
