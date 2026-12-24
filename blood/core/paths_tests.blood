@@ -1,0 +1,72 @@
+namespace bgrun.core
+
+test "state dir honours absolute xdg data home" {
+    assert state_dir_from(Option.Some("/data"), Option.Some("/home/u")) == Option.Some("/data/bgrun")
+}
+
+test "state dir ignores relative or empty xdg data home" {
+    assert state_dir_from(Option.Some("relative/dir"), Option.Some("/home/u")) == Option.Some("/home/u/.local/share/bgrun")
+    assert state_dir_from(Option.Some(""), Option.Some("/home/u")) == Option.Some("/home/u/.local/share/bgrun")
+}
+
+test "state dir falls back to home" {
+    assert state_dir_from(Option.None, Option.Some("/home/u")) == Option.Some("/home/u/.local/share/bgrun")
+}
+
+test "state dir without home is none" {
+    assert state_dir_from(Option.None, Option.None).is_none()
+    assert state_dir_from(Option.Some("relative"), Option.None).is_none()
+    assert state_dir_from(Option.None, Option.Some("")).is_none()
+}
+
+test "state dir with fallback" {
+    assert state_dir_or(Option.Some("/data"), Option.None, "/tmp/bgrun-1") == "/data/bgrun"
+    assert state_dir_or(Option.None, Option.None, "/tmp/bgrun-1") == "/tmp/bgrun-1"
+}
+
+test "socket path from runtime dir" {
+    assert socket_path_from(Option.Some("/run/user/1000"), "/tmp/bgrun-1000") == "/run/user/1000/bgrun/daemon.sock"
+}
+
+test "socket path falls back when runtime dir is missing or empty" {
+    assert socket_path_from(Option.None, "/tmp/bgrun-1000") == "/tmp/bgrun-1000/daemon.sock"
+    assert socket_path_from(Option.Some(""), "/tmp/bgrun-1000") == "/tmp/bgrun-1000/daemon.sock"
+}
+
+test "job paths" {
+    assert jobs_dir("/state") == "/state/jobs"
+    assert job_dir("/state", "abc") == "/state/jobs/abc"
+    assert meta_path("/state", "abc") == "/state/jobs/abc/meta.json"
+    assert status_path("/state", "abc") == "/state/jobs/abc/status.json"
+    assert log_path("/state", "abc") == "/state/jobs/abc/stdout.log"
+}
+
+test "daemon paths" {
+    assert audit_path("/state") == "/state/audit.log"
+    assert daemon_log_path("/state") == "/state/daemon.log"
+    assert pidfile_path("/state") == "/state/daemon.pid"
+}
+
+test "timestamp formats epoch and positive instants" {
+    assert timestamp_rfc3339_millis(0i64) == Option.Some("1970-01-01T00:00:00.000Z")
+    assert timestamp_rfc3339_millis(1000000000i64) == Option.Some("1970-01-01T00:00:01.000Z")
+    assert timestamp_rfc3339_millis(1500000000i64) == Option.Some("1970-01-01T00:00:01.500Z")
+    assert timestamp_rfc3339_millis(1999999i64) == Option.Some("1970-01-01T00:00:00.001Z")
+}
+
+test "timestamp formats a known date" {
+    // 2024-01-02T03:04:05.006Z
+    assert timestamp_rfc3339_millis(1704164645006000000i64) == Option.Some("2024-01-02T03:04:05.006Z")
+    // 2024-02-29T00:00:00Z, a leap day.
+    assert timestamp_rfc3339_millis(1709164800000000000i64) == Option.Some("2024-02-29T00:00:00.000Z")
+}
+
+test "timestamp formats instants before the epoch" {
+    assert timestamp_rfc3339_millis(-1i64) == Option.Some("1969-12-31T23:59:59.999Z")
+    assert timestamp_rfc3339_millis(-1500000000i64) == Option.Some("1969-12-31T23:59:58.500Z")
+}
+
+test "timestamp covers the whole i64 nanosecond range" {
+    assert timestamp_rfc3339_millis(std.i64.MIN).is_some()
+    assert timestamp_rfc3339_millis(std.i64.MAX).is_some()
+}

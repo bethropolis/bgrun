@@ -1,0 +1,387 @@
+namespace bgrun.core
+
+priv fn sample_toml() -> str {
+    r#"
+[jobs.server]
+cmd = "cargo run --release"
+ready-when = "listening on"
+workspace = "myproject"
+
+[jobs.db]
+cmd = "docker run --rm -p 5432:5432 postgres:16"
+ready-when-port = 5432
+workspace = "myproject"
+
+[jobs.worker]
+cmd = "cargo run --bin worker"
+after = "db"
+workspace = "myproject"
+
+[jobs.reliable]
+cmd = "python worker.py"
+restart = "on-crash"
+workspace = "myproject"
+"#
+}
+
+priv fn args_of(name: str, text: str) -> bgrun.proto.RunArgs fails { ConfigError } {
+    let config: BgrunToml = parse_config(text)?
+    resolve_job_args(name, config)?
+}
+
+/// Resolves a job and returns a short description of the outcome:
+/// the parse-error message, or a tag naming the other error variant.
+priv fn resolve_error(name: str, text: str) -> str {
+    try {
+        let config: BgrunToml = parse_config(text)?
+        let _: bgrun.proto.RunArgs = resolve_job_args(name, config)?
+        "no error"
+    } catch {
+        ConfigError.JobNotFound { name: missing } => "job-not-found '${missing}'",
+        ConfigError.ParseError { message } => message,
+        ConfigError.InvalidRestartPolicy { job: bad_job, value } => "invalid restart '${value}' for '${bad_job}'",
+    }
+}
+
+priv fn parse_fails(text: str) -> bool {
+    try {
+        let _: BgrunToml = parse_config(text)?
+        false
+    } catch {
+        ConfigError.ParseError { .. } => true,
+        ConfigError.JobNotFound { .. } => false,
+        ConfigError.InvalidRestartPolicy { .. } => false,
+    }
+}
+
+test "parse config" {
+    let config: BgrunToml = parse_config(sample_toml())?
+    assert config.jobs.contains("server")
+    assert config.jobs.contains("db")
+    assert config.jobs.contains("worker")
+    assert config.jobs.len() == 4u64
+    assert config.job("server") is .Some(_)
+    assert config.job("nope").is_none()
+}
+
+test "resolve server" {
+    let args: bgrun.proto.RunArgs = args_of("server", sample_toml())?
+    assert args.cmd == ["cargo", "run", "--release"]
+    assert args.name == Option.Some("server")
+    assert args.readiness == Option.Some(bgrun.proto.ReadinessStrategy.LogPattern("listening on"))
+    assert args.workspace == Option.Some("myproject")
+}
+
+test "resolve db with port" {
+    let args: bgrun.proto.RunArgs = args_of("db", sample_toml())?
+    assert args.cmd == ["docker", "run", "--rm", "-p", "5432:5432", "postgres:16"]
+    assert args.readiness == Option.Some(bgrun.proto.ReadinessStrategy.TcpPort(5432))
+}
+
+test "resolve missing job" {
+    assert resolve_error("nonexistent", sample_toml()) == "job-not-found 'nonexistent'"
+}
+
+test "resolve worker has no readiness" {
+    let args: bgrun.proto.RunArgs = args_of("worker", sample_toml())?
+    assert args.cmd == ["cargo", "run", "--bin", "worker"]
+    assert args.readiness.is_none()
+    assert args.after == Option.Some("db")
+}
+
+test "resolve restart policy" {
+    let args: bgrun.proto.RunArgs = args_of("reliable", sample_toml())?
+    assert args.restart == Option.Some(bgrun.proto.RestartPolicy.OnCrash { backoff_ms: 2000u64 })
+}
+
+test "resolve restart policies and max retries" {
+    let text: str = r#"
+[jobs.a]
+cmd = "true"
+restart = "never"
+
+[jobs.b]
+cmd = "true"
+restart = "on-failure"
+max-retries = 3
+
+[jobs.c]
+cmd = "true"
+restart = "always"
+backoff-ms = 500
+"#
+    let a: bgrun.proto.RunArgs = args_of("a", text)?
+    assert a.restart == Option.Some(bgrun.proto.RestartPolicy.Never)
+    assert a.max_retries.is_none()
+    let b: bgrun.proto.RunArgs = args_of("b", text)?
+    assert b.restart == Option.Some(bgrun.proto.RestartPolicy.OnFailure { backoff_ms: 2000u64 })
+    assert b.max_retries == Option.Some(3u32)
+    let c: bgrun.proto.RunArgs = args_of("c", text)?
+    assert c.restart == Option.Some(bgrun.proto.RestartPolicy.Always { backoff_ms: 500u64 })
+}
+
+test "resolve log rotation" {
+    let text: str = r#"
+[jobs.a]
+cmd = "true"
+log-max-size = "10M"
+log-keep = 3
+
+[jobs.b]
+cmd = "true"
+log-max-size = 4096
+"#
+    let a: bgrun.proto.RunArgs = args_of("a", text)?
+    assert a.log_max_size == Option.Some(10485760u64)
+    assert a.log_keep == Option.Some(3u32)
+    let b: bgrun.proto.RunArgs = args_of("b", text)?
+    assert b.log_max_size == Option.Some(4096u64)
+    assert b.log_keep.is_none()
+}
+
+test "resolve resource limits" {
+    let text: str = r#"
+[jobs.limited]
+cmd = "true"
+memory-max = "512M"
+cpu-quota = 50
+pids-max = 64
+sandbox = true
+"#
+    let args: bgrun.proto.RunArgs = args_of("limited", text)?
+    assert args.memory_max == Option.Some(536870912u64)
+    assert args.cpu_quota == Option.Some(50u32)
+    assert args.pids_max == Option.Some(64u32)
+    assert args.sandbox
+    assert !args.pty
+}
+
+test "invalid resource limits error" {
+    for key in ["cpu-quota", "pids-max"] {
+        let text: str = "[jobs.bad]\ncmd = \"true\"\n${key} = 0\n"
+        let message: str = resolve_error("bad", text)
+        assert message.contains(key)
+    }
+}
+
+test "log keep zero errors" {
+    let message: str = resolve_error("bad", "[jobs.bad]\ncmd = \"true\"\nlog-keep = 0\n")
+    assert message.contains("log-keep")
+}
+
+test "invalid log size errors" {
+    let message: str = resolve_error("bad", "[jobs.bad]\ncmd = \"true\"\nlog-max-size = \"10x\"\n")
+    assert message.contains("invalid size")
+    assert message.contains("10x")
+}
+
+test "invalid memory size errors" {
+    let message: str = resolve_error("bad", "[jobs.bad]\ncmd = \"true\"\nmemory-max = \"10x\"\n")
+    assert message.contains("invalid size")
+}
+
+test "invalid restart policy errors" {
+    let message: str = resolve_error("typo", "[jobs.typo]\ncmd = \"true\"\nrestart = \"on_crash\"\n")
+    assert message.contains("on_crash")
+    assert message.contains("typo")
+}
+
+test "restart policy error message" {
+    let err: ConfigError = ConfigError.InvalidRestartPolicy { job: "j", value: "sometimes" }
+    assert err.message() == "job 'j': invalid restart policy 'sometimes' (expected 'never', 'on-crash', 'on-failure' or 'always')"
+}
+
+test "array cmd syntax" {
+    let text: str = r#"
+[jobs.server]
+cmd = ["cargo", "run", "--release"]
+ready-when = "listening on"
+"#
+    let args: bgrun.proto.RunArgs = args_of("server", text)?
+    assert args.cmd == ["cargo", "run", "--release"]
+}
+
+test "quoted cmd with spaces" {
+    let text: str = r#"
+[jobs.test]
+cmd = "echo 'hello world'"
+"#
+    let args: bgrun.proto.RunArgs = args_of("test", text)?
+    assert args.cmd == ["echo", "hello world"]
+}
+
+test "unmatched quotes in cmd string error" {
+    let message: str = resolve_error("bad", "[jobs.bad]\ncmd = \"echo 'oops\"\n")
+    assert message.contains("unmatched quotes")
+    assert message.contains("bad")
+}
+
+test "resolve ready when regex" {
+    let text: str = r#"
+[jobs.api]
+cmd = "cargo run"
+ready-when-regex = "listening on :\\d+"
+"#
+    let args: bgrun.proto.RunArgs = args_of("api", text)?
+    assert args.readiness == Option.Some(bgrun.proto.ReadinessStrategy.LogPatternRegex("listening on :\\d+"))
+}
+
+test "readiness precedence is regex then substring then port then url then file" {
+    let text: str = r#"
+[jobs.a]
+cmd = "true"
+ready-when = "sub"
+ready-when-port = 1234
+ready-when-url = "http://x"
+ready-when-file = "/tmp/x"
+
+[jobs.b]
+cmd = "true"
+ready-when-regex = "^r$"
+ready-when = "sub"
+
+[jobs.c]
+cmd = "true"
+ready-when-port = 1234
+ready-when-url = "http://x"
+
+[jobs.d]
+cmd = "true"
+ready-when-url = "http://x"
+ready-when-file = "/tmp/x"
+
+[jobs.e]
+cmd = "true"
+ready-when-file = "/tmp/x"
+"#
+    assert args_of("a", text)?.readiness == Option.Some(bgrun.proto.ReadinessStrategy.LogPattern("sub"))
+    assert args_of("b", text)?.readiness == Option.Some(bgrun.proto.ReadinessStrategy.LogPatternRegex("^r$"))
+    assert args_of("c", text)?.readiness == Option.Some(bgrun.proto.ReadinessStrategy.TcpPort(1234))
+    assert args_of("d", text)?.readiness == Option.Some(bgrun.proto.ReadinessStrategy.HttpPoll("http://x"))
+    assert args_of("e", text)?.readiness == Option.Some(bgrun.proto.ReadinessStrategy.FileExists("/tmp/x"))
+}
+
+test "pty defaults to true unless sandboxed" {
+    let plain: bgrun.proto.RunArgs = args_of("a", "[jobs.a]\ncmd = \"true\"\n")?
+    assert plain.pty
+    assert !plain.sandbox
+    let sandboxed: bgrun.proto.RunArgs = args_of("a", "[jobs.a]\ncmd = \"true\"\nsandbox = true\n")?
+    assert !sandboxed.pty
+    assert sandboxed.sandbox
+}
+
+test "explicit pty and sandbox conflict" {
+    let message: str = resolve_error("a", "[jobs.a]\ncmd = \"true\"\npty = true\nsandbox = true\n")
+    assert message.contains("sandbox")
+    assert message.contains("pty")
+    let args: bgrun.proto.RunArgs = args_of("a", "[jobs.a]\ncmd = \"true\"\npty = false\nsandbox = true\n")?
+    assert !args.pty
+}
+
+test "explicit pty false is honoured" {
+    let args: bgrun.proto.RunArgs = args_of("a", "[jobs.a]\ncmd = \"true\"\npty = false\n")?
+    assert !args.pty
+}
+
+test "empty toml" {
+    let config: BgrunToml = parse_config("")?
+    assert config.jobs.is_empty()
+}
+
+test "invalid toml" {
+    assert parse_fails("not valid toml {{{")
+}
+
+test "jobs must be a table" {
+    assert parse_fails("jobs = 5")
+}
+
+test "job table must have cmd" {
+    let message: str = resolve_error("a", "[jobs.a]\nworkspace = \"ws\"\n")
+    assert message.contains("cmd")
+}
+
+test "cmd must be a string or array" {
+    assert parse_fails("[jobs.a]\ncmd = 5\n")
+    assert parse_fails("[jobs.a]\ncmd = [\"ok\", 5]\n")
+}
+
+test "wrong field types error" {
+    assert parse_fails("[jobs.a]\ncmd = \"true\"\npty = \"yes\"\n")
+    assert parse_fails("[jobs.a]\ncmd = \"true\"\nready-when-port = \"1234\"\n")
+    assert parse_fails("[jobs.a]\ncmd = \"true\"\ncpu-quota = -1\n")
+    assert parse_fails("[jobs.a]\ncmd = \"true\"\nlog-max-size = -1\n")
+    assert parse_fails("[jobs.a]\ncmd = \"true\"\nready-when-port = 70000\n")
+}
+
+test "resolve env table" {
+    let text: str = r#"
+[jobs.a]
+cmd = "true"
+env = { FOO = "bar", BAZ = "qux" }
+"#
+    let args: bgrun.proto.RunArgs = args_of("a", text)?
+    assert args.env.len() == 2u64
+    assert args.env.get("FOO")? == "bar"
+    assert args.env.get("BAZ")? == "qux"
+}
+
+test "resolve allocate port" {
+    let args: bgrun.proto.RunArgs = args_of("a", "[jobs.a]\ncmd = \"true\"\nallocate-port = \"PORT\"\n")?
+    assert args.allocate_port == Option.Some("PORT")
+}
+
+test "resolve health check url and port" {
+    let text: str = r#"
+[jobs.url]
+cmd = "true"
+health-check-url = "http://localhost:1/health"
+health-interval-secs = 5
+health-threshold = 2
+
+[jobs.port]
+cmd = "true"
+health-check-port = 9999
+"#
+    let url: bgrun.proto.RunArgs = args_of("url", text)?
+    assert url.health_check == Option.Some(bgrun.proto.ReadinessStrategy.HttpPoll("http://localhost:1/health"))
+    assert url.health_interval_secs == Option.Some(5u64)
+    assert url.health_threshold == Option.Some(2u32)
+    let port: bgrun.proto.RunArgs = args_of("port", text)?
+    assert port.health_check == Option.Some(bgrun.proto.ReadinessStrategy.TcpPort(9999))
+}
+
+test "health check url wins over port" {
+    let args: bgrun.proto.RunArgs = args_of("a", "[jobs.a]\ncmd = \"true\"\nhealth-check-url = \"http://x\"\nhealth-check-port = 1\n")?
+    assert args.health_check == Option.Some(bgrun.proto.ReadinessStrategy.HttpPoll("http://x"))
+}
+
+test "resolve pty cols and rows" {
+    let args: bgrun.proto.RunArgs = args_of("a", "[jobs.a]\ncmd = \"true\"\ncols = 120\nrows = 40\n")?
+    assert args.pty_cols == Option.Some(120u16)
+    assert args.pty_rows == Option.Some(40u16)
+}
+
+test "resolve cwd runtime and rss limits" {
+    let text: str = r#"
+[jobs.a]
+cmd = "true"
+cwd = "/tmp/work"
+max-rss-mb = 128
+max-runtime-ms = 30000
+"#
+    let args: bgrun.proto.RunArgs = args_of("a", text)?
+    assert args.cwd == Option.Some("/tmp/work")
+    assert args.max_rss_mb == Option.Some(128u64)
+    assert args.max_runtime_ms == Option.Some(30000u64)
+}
+
+test "resolve config text convenience" {
+    let args: bgrun.proto.RunArgs = resolve_config_text("server", sample_toml())?
+    assert args.name == Option.Some("server")
+}
+
+test "error message formats" {
+    assert ConfigError.JobNotFound { name: "x" }.message() == "job 'x' not found in config"
+    assert ConfigError.ParseError { message: "bad" }.message() == "config parse error: bad"
+}

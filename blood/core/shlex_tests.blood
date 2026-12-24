@@ -1,0 +1,74 @@
+namespace bgrun.core
+
+/// `split(text)` with errors folded to an empty word list; pair with
+/// `.is_none()` checks when the error case matters.
+priv fn words(text: str) -> Vec<str> {
+    split(text) ?? Vec.new()
+}
+
+test "shlex splits plain words" {
+    assert split("foo baz") == Option.Some(["foo", "baz"])
+    assert split("   foo \nbar") == Option.Some(["foo", "bar"])
+    assert split("a\tb") == Option.Some(["a", "b"])
+}
+
+test "shlex keeps dollar signs" {
+    assert split("foo$$baz") == Option.Some(["foo$$baz"])
+}
+
+test "shlex joins adjacent quoted pieces" {
+    assert split("foo\"bar\"baz") == Option.Some(["foobarbaz"])
+    assert split("foo \"bar\"baz") == Option.Some(["foo", "barbaz"])
+    assert split("a'b c'd") == Option.Some(["ab cd"])
+}
+
+test "shlex backslash escapes" {
+    assert split("foo\\ bar") == Option.Some(["foo bar"])
+    // backslash-newline is a line continuation
+    assert split("foo\\\nbar") == Option.Some(["foobar"])
+    assert split("\"foo\\\nbar\"") == Option.Some(["foobar"])
+    assert split("a\\\nb") == Option.Some(["ab"])
+}
+
+test "shlex single quotes are literal" {
+    assert split("'baz\\$$b'") == Option.Some(["baz\\$$b"])
+    assert split("'\\n'") == Option.Some(["\\n"])
+    assert split("'\\\\n'") == Option.Some(["\\\\n"])
+}
+
+test "shlex empty quotes produce empty words" {
+    assert split("''") == Option.Some([""])
+    assert split("\"\"") == Option.Some([""])
+    assert split("echo ''") == Option.Some(["echo", ""])
+}
+
+test "shlex empty inputs" {
+    assert words("").is_empty()
+    assert words("   \t\n ").is_empty()
+    assert words("#only a comment").is_empty()
+}
+
+test "shlex comments" {
+    assert split("foo #bar\nbaz") == Option.Some(["foo", "baz"])
+    assert split("foo #bar") == Option.Some(["foo"])
+    assert split("foo#bar") == Option.Some(["foo#bar"])
+    assert split("#lead\nx") == Option.Some(["x"])
+}
+
+test "shlex rejects unmatched quotes" {
+    assert split("\"").is_none()
+    assert split("'").is_none()
+    assert split("\"\\").is_none()
+    assert split("'\\").is_none()
+    assert split("foo\"#bar").is_none()
+    assert split("'baz\\''").is_none()
+}
+
+test "shlex rejects a trailing backslash" {
+    assert split("\\").is_none()
+    assert split("foo\\").is_none()
+}
+
+test "shlex treats carriage return as ordinary" {
+    assert split("a\rb") == Option.Some(["a\rb"])
+}

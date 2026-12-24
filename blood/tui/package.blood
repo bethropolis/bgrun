@@ -8,5 +8,6 @@ Package {
         Dep { name: "vt", source: .Blood, caps: [.Env] }
         Dep { name: "pty", source: .Blood, allow_ffi: true }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
     ]
 }

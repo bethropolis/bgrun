@@ -1,0 +1,132 @@
+namespace bgrun.core
+
+/// A bgrun duration, in milliseconds.
+///
+/// Text forms (trimmed first): `500ms`, `5s`, `2m`, `1h`, or a bare number of
+/// seconds (`30`). Suffixes are case-sensitive, matching the Rust parser.
+@derive(std.Eq, Copy)
+pub struct BgrunDuration {
+    pub ms: u64,
+}
+
+/// A bgrun byte size, e.g. a log rotation threshold.
+///
+/// Text forms (trimmed first): `1024`, `50b`, `1k`/`1K`, `50m`/`50MB`, `2g`.
+/// Suffixes are ASCII case-insensitive and the multiplication saturates.
+@derive(std.Eq, Copy)
+pub struct BgrunSize {
+    pub bytes: u64,
+}
+
+/// ASCII lowercase of one byte.
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Whether `text` ends with `suffix`, comparing ASCII letters case-insensitively.
+priv fn ends_with_ignore_ascii_case(text: str, suffix: str) -> bool {
+    let t: [u8] = text
+    let s: [u8] = suffix
+    if s.len > t.len {
+        return false
+    }
+    let offset: u64 = t.len - s.len
+    for i in 0..s.len {
+        if ascii_lower(t[offset + i]) != ascii_lower(s[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// `text` as a decimal u64, or `.None` on malformed input or overflow.
+priv fn parse_u64_option(text: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// `a * b`, or `.None` on overflow.
+priv fn checked_mul_option(a: u64, b: u64) -> Option<u64> {
+    try {
+        .Some(a.checked_mul(b)?)
+    } catch {
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Parses a duration text into milliseconds.
+pub fn BgrunDuration.parse(text: str) -> Option<BgrunDuration> {
+    let s: str = text.trim()
+    let suffixes: [str] = ["ms", "s", "m", "h"]
+    let multipliers: [u64] = [1u64, 1000u64, 60000u64, 3600000u64]
+    for i in 0..suffixes.len() {
+        let suffix: str = suffixes[i]
+        if s.ends_with(suffix) {
+            // The numeric part is not trimmed: "5 s" is invalid, as in Rust.
+            let number_text: str = s[0..s.len - suffix.len]
+            let number: u64 = parse_u64_option(number_text)?
+            let ms: u64 = checked_mul_option(number, multipliers[i])?
+            return .Some(BgrunDuration { ms })
+        }
+    }
+    // Bare numbers are seconds.
+    let seconds: u64 = parse_u64_option(s)?
+    let ms: u64 = checked_mul_option(seconds, 1000u64)?
+    .Some(BgrunDuration { ms })
+}
+
+/// Parses a size text into bytes.
+///
+/// `saturate` selects the overflow behavior: `true` clamps at `u64.MAX`
+/// (the CLI `BgrunSize`), `false` rejects (the config `log-max-size` parser).
+priv fn parse_size_impl(text: str, saturate: bool) -> Option<u64> {
+    let s: str = text.trim()
+    // Longest suffixes first so "mb" never parses as "b".
+    let suffixes: [str] = ["kb", "mb", "gb", "k", "m", "g", "b"]
+    let multipliers: [u64] = [1024u64, 1048576u64, 1073741824u64, 1024u64, 1048576u64, 1073741824u64, 1u64]
+    for i in 0..suffixes.len() {
+        let suffix: str = suffixes[i]
+        if ends_with_ignore_ascii_case(s, suffix) {
+            let number_text: str = s[0..s.len - suffix.len].trim()
+            let number: u64 = parse_u64_option(number_text)?
+            if saturate {
+                return .Some(number.saturating_mul(multipliers[i]))
+            }
+            return checked_mul_option(number, multipliers[i])
+        }
+    }
+    parse_u64_option(s)
+}
+
+/// Parses a size text into bytes, saturating on overflow.
+pub fn BgrunSize.parse(text: str) -> Option<BgrunSize> {
+    match parse_size_impl(text, true) {
+        .Some(bytes) => .Some(BgrunSize { bytes }),
+        .None => .None,
+    }
+}
+
+/// Parses a duration text and returns its milliseconds.
+pub fn parse_duration(text: str) -> Option<u64> {
+    match BgrunDuration.parse(text) {
+        .Some(duration) => .Some(duration.ms),
+        .None => .None,
+    }
+}
+
+/// Parses a size text and returns its bytes, saturating at `u64.MAX`.
+pub fn parse_size(text: str) -> Option<u64> {
+    parse_size_impl(text, true)
+}
+
+/// Parses a size text and returns its bytes, rejecting overflow.
+///
+/// This is the stricter rule the bgrun.toml parser uses for
+/// `log-max-size` / `memory-max`.
+pub fn parse_size_checked(text: str) -> Option<u64> {
+    parse_size_impl(text, false)
+}

@@ -1,0 +1,296 @@
+namespace bgrun.core
+
+priv fn make_job() -> Job {
+    Job.new("test-id", ["sleep", "60"], Option.None, Option.None)
+}
+
+test "job new starts in starting" {
+    let job: Job = make_job()
+    assert job.state == bgrun.proto.JobState.Starting
+    assert job.is_alive()
+    assert !job.is_terminal()
+    assert job.started_at == ""
+    assert job.pid.is_none()
+}
+
+test "job new at stamps the start time" {
+    let job: Job = Job.new_at("id", ["true"], Option.None, Option.None, "2024-01-02T03:04:05Z")
+    assert job.started_at == "2024-01-02T03:04:05Z"
+    assert job.to_record().started_at == "2024-01-02T03:04:05Z"
+}
+
+test "with helpers set fields" {
+    let job: Job = make_job()
+        .with_started_at("2024-01-01T00:00:00Z")
+        .with_pid(42)
+        .with_readiness(bgrun.proto.ReadinessStrategy.LogPattern("ready"))
+        .with_restart(bgrun.proto.RestartPolicy.OnCrash { backoff_ms: 10 })
+        .with_env("FOO", "bar")
+    assert job.pid == Option.Some(42u32)
+    assert job.env.get("FOO")? == "bar"
+    assert job.readiness == Option.Some(bgrun.proto.ReadinessStrategy.LogPattern("ready"))
+    assert job.restart == Option.Some(bgrun.proto.RestartPolicy.OnCrash { backoff_ms: 10 })
+}
+
+test "transition starting to running" {
+    let job: Job = make_job()
+    job.transition(bgrun.proto.JobState.Running)?
+    assert job.state == bgrun.proto.JobState.Running
+    assert job.is_alive()
+}
+
+test "transition starting to ready" {
+    let job: Job = make_job()
+    job.transition(bgrun.proto.JobState.Ready)?
+    assert job.state == bgrun.proto.JobState.Ready
+    assert job.is_alive()
+}
+
+test "transition running to ready" {
+    let job: Job = make_job()
+    job.transition(bgrun.proto.JobState.Running)?
+    job.transition(bgrun.proto.JobState.Ready)?
+    assert job.state == bgrun.proto.JobState.Ready
+    assert job.is_alive()
+}
+
+test "transition running to exited" {
+    let job: Job = make_job()
+    job.transition(bgrun.proto.JobState.Running)?
+    job.transition(bgrun.proto.JobState.Exited)?
+    assert job.state == bgrun.proto.JobState.Exited
+    assert !job.is_alive()
+    assert job.is_terminal()
+}
+
+test "transition running to crashed" {
+    let job: Job = make_job()
+    job.transition(bgrun.proto.JobState.Running)?
+    job.transition(bgrun.proto.JobState.Crashed)?
+    assert job.state == bgrun.proto.JobState.Crashed
+    assert !job.is_alive()
+}
+
+test "transition running to killed" {
+    let job: Job = make_job()
+    job.transition(bgrun.proto.JobState.Running)?
+    job.transition(bgrun.proto.JobState.Killed)?
+    assert job.state == bgrun.proto.JobState.Killed
+    assert !job.is_alive()
+}
+
+test "transition ready to exited" {
+    let job: Job = make_job()
+    job.transition(bgrun.proto.JobState.Ready)?
+    job.transition(bgrun.proto.JobState.Exited)?
+    assert job.state == bgrun.proto.JobState.Exited
+}
+
+test "transition starting to every terminal state" {
+    let terminals: Vec<bgrun.proto.JobState> = [
+        bgrun.proto.JobState.Exited,
+        bgrun.proto.JobState.Crashed,
+        bgrun.proto.JobState.Killed,
+    ]
+    for terminal in terminals {
+        let job: Job = make_job()
+        job.transition(terminal)?
+        assert !job.is_alive()
+        assert job.is_terminal()
+    }
+}
+
+test "transition killed to ready is invalid" {
+    let job: Job = make_job()
+    job.transition(bgrun.proto.JobState.Running)?
+    job.transition(bgrun.proto.JobState.Killed)?
+    let failed: bool = try {
+        job.transition(bgrun.proto.JobState.Ready)?
+        false
+    } catch {
+        JobError.InvalidTransition { .. } => true,
+    }
+    assert failed
+    assert job.state == bgrun.proto.JobState.Killed
+}
+
+test "transition exited to running is invalid" {
+    let job: Job = make_job()
+    job.transition(bgrun.proto.JobState.Running)?
+    job.transition(bgrun.proto.JobState.Exited)?
+    let failed: bool = try {
+        job.transition(bgrun.proto.JobState.Running)?
+        false
+    } catch {
+        JobError.InvalidTransition { .. } => true,
+    }
+    assert failed
+    assert job.state == bgrun.proto.JobState.Exited
+}
+
+test "invalid transition carries from and to" {
+    let job: Job = make_job()
+    job.transition(bgrun.proto.JobState.Running)?
+    job.transition(bgrun.proto.JobState.Killed)?
+    let failed: bool = try {
+        job.transition(bgrun.proto.JobState.Ready)?
+        false
+    } catch {
+        JobError.InvalidTransition { from, to } => {
+            assert from == bgrun.proto.JobState.Killed
+            assert to == bgrun.proto.JobState.Ready
+            true
+        }
+    }
+    assert failed
+}
+
+test "transition matrix matches can_transition" {
+    let states: Vec<bgrun.proto.JobState> = [
+        bgrun.proto.JobState.Starting,
+        bgrun.proto.JobState.Running,
+        bgrun.proto.JobState.Ready,
+        bgrun.proto.JobState.Exited,
+        bgrun.proto.JobState.Crashed,
+        bgrun.proto.JobState.Killed,
+    ]
+    for from in states {
+        for to in states {
+            let job: Job = make_job()
+            if from != bgrun.proto.JobState.Starting {
+                job.transition(from)?
+            }
+            let allowed: bool = can_transition(from, to)
+            let succeeded: bool = try {
+                job.transition(to)?
+                true
+            } catch {
+                JobError.InvalidTransition { .. } => false,
+            }
+            assert succeeded == allowed
+        }
+    }
+}
+
+test "is alive across states" {
+    let job: Job = make_job()
+    assert job.is_alive()
+    job.transition(bgrun.proto.JobState.Running)?
+    assert job.is_alive()
+    job.transition(bgrun.proto.JobState.Ready)?
+    assert job.is_alive()
+    job.transition(bgrun.proto.JobState.Exited)?
+    assert !job.is_alive()
+}
+
+test "is terminal state classifier" {
+    assert !is_terminal_state(bgrun.proto.JobState.Starting)
+    assert !is_terminal_state(bgrun.proto.JobState.Running)
+    assert !is_terminal_state(bgrun.proto.JobState.Ready)
+    assert is_terminal_state(bgrun.proto.JobState.Exited)
+    assert is_terminal_state(bgrun.proto.JobState.Crashed)
+    assert is_terminal_state(bgrun.proto.JobState.Killed)
+}
+
+test "error message names both states" {
+    let err: JobError = JobError.InvalidTransition {
+        from: bgrun.proto.JobState.Killed,
+        to: bgrun.proto.JobState.Ready,
+    }
+    let msg: str = err.message()
+    assert msg.contains("killed")
+    assert msg.contains("ready")
+    assert msg == "invalid transition from killed to ready"
+}
+
+test "to record carries identity and state" {
+    let job: Job = make_job()
+    let record: bgrun.proto.JobRecord = job.to_record()
+    assert record.id == "test-id"
+    assert record.state == bgrun.proto.JobState.Starting
+    assert record.cmd.contains("sleep")
+    assert record.name.is_none()
+}
+
+test "from record restores fields" {
+    let job: Job = make_job().with_started_at("2024-01-01T00:00:00Z")
+    job.workspace = Option.Some("ws")
+    job.pty = true
+    job.env.insert("A", "1")
+    let record: bgrun.proto.JobRecord = job.to_record()
+    let restored: Job = Job.from_record(record)
+    assert restored.id == "test-id"
+    assert restored.workspace == Option.Some("ws")
+    assert restored.started_at == "2024-01-01T00:00:00Z"
+    assert restored.pty
+    assert restored.env.get("A")? == "1"
+    assert restored.state == bgrun.proto.JobState.Starting
+    assert restored.ready_at.is_none()
+    assert restored.exit_code.is_none()
+}
+
+test "status round trip" {
+    let job: Job = make_job()
+    job.transition(bgrun.proto.JobState.Running)?
+    job.mark_ready("2024-01-01T00:00:01Z")?
+    job.apply_exit(0)?
+    let status: bgrun.proto.JobStatus = job.to_status()
+    assert status.state == bgrun.proto.JobState.Exited
+    assert status.exit_code == Option.Some(0i64)
+    let restored: Job = Job.from_record_and_status(job.to_record(), status)
+    assert restored.state == bgrun.proto.JobState.Exited
+    assert restored.ready_at == Option.Some("2024-01-01T00:00:01Z")
+    assert restored.exit_code == Option.Some(0i64)
+}
+
+test "apply exit succeeds on a running job" {
+    let job: Job = make_job()
+    job.transition(bgrun.proto.JobState.Running)?
+    job.apply_exit(0)?
+    assert job.state == bgrun.proto.JobState.Exited
+    assert job.exit_code == Option.Some(0i64)
+    let failed: Job = make_job()
+    failed.transition(bgrun.proto.JobState.Running)?
+    failed.apply_exit(7)?
+    assert failed.state == bgrun.proto.JobState.Crashed
+    assert failed.exit_code == Option.Some(7i64)
+}
+
+test "apply exit records code on a killed job without changing state" {
+    let job: Job = make_job()
+    job.transition(bgrun.proto.JobState.Running)?
+    job.apply_kill()?
+    job.apply_exit(137)?
+    assert job.state == bgrun.proto.JobState.Killed
+    assert job.exit_code == Option.Some(137i64)
+}
+
+test "apply kill only moves alive jobs" {
+    let job: Job = make_job()
+    job.apply_kill()?
+    assert job.state == bgrun.proto.JobState.Killed
+    job.apply_kill()?
+    assert job.state == bgrun.proto.JobState.Killed
+}
+
+test "mark ready stamps and refreshes" {
+    let job: Job = make_job()
+    job.mark_ready("t1")?
+    assert job.state == bgrun.proto.JobState.Ready
+    assert job.ready_at == Option.Some("t1")
+    job.mark_ready("t2")?
+    assert job.ready_at == Option.Some("t2")
+}
+
+test "begin restart resets the run fields" {
+    let job: Job = make_job()
+    job.transition(bgrun.proto.JobState.Running)?
+    job.mark_ready("t1")?
+    job.apply_exit(2)?
+    job.begin_restart()
+    assert job.restart_count == 1u32
+    assert job.state == bgrun.proto.JobState.Starting
+    assert job.ready_at.is_none()
+    assert job.exit_code.is_none()
+    assert job.pid.is_none()
+}

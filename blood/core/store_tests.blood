@@ -1,0 +1,215 @@
+namespace bgrun.core
+
+priv fn make_store_job(move id: str, move name: Option<str>, move workspace: Option<str>) -> Job {
+    Job.new(move id, ["cmd"], move name, move workspace)
+}
+
+/// The id of `job`, or "" when absent (keeps assertions short).
+priv fn id_of(job: Option<Job>) -> str {
+    match job {
+        .Some(j) => j.id.clone(),
+        .None => "",
+    }
+}
+
+/// The state of `job`, or Killed when absent (only used where a job exists).
+priv fn state_of(job: Option<Job>) -> bgrun.proto.JobState {
+    match job {
+        .Some(j) => j.state,
+        .None => bgrun.proto.JobState.Killed,
+    }
+}
+
+test "store insert and get" {
+    let store: JobStore = JobStore.new()
+    assert store.is_empty()
+    store.insert(make_store_job("id1", Option.None, Option.None))
+    assert store.len() == 1
+    assert store.contains("id1")
+    assert id_of(store.get("id1")) == "id1"
+}
+
+test "store with job allows modification" {
+    let store: JobStore = JobStore.new()
+    let job: Job = make_store_job("id1", Option.None, Option.None)
+    job.state = bgrun.proto.JobState.Running
+    store.insert(job)
+    let updated: bool = store.with_job("id1", |mut job: Job| {
+        job.state = bgrun.proto.JobState.Exited
+    })
+    assert updated
+    assert state_of(store.get("id1")) == bgrun.proto.JobState.Exited
+}
+
+test "store with job missing id" {
+    let store: JobStore = JobStore.new()
+    let updated: bool = store.with_job("missing", |mut job: Job| {
+        job.state = bgrun.proto.JobState.Running
+    })
+    assert !updated
+    assert store.is_empty()
+}
+
+test "store get nonexistent" {
+    let store: JobStore = JobStore.new()
+    assert store.get("missing").is_none()
+    assert store.get("missing") is .None
+}
+
+test "store find by name" {
+    let store: JobStore = JobStore.new()
+    store.insert(make_store_job("id1", Option.Some("server"), Option.None))
+    assert id_of(store.find_by_name("server")) == "id1"
+}
+
+test "store find by name is case sensitive" {
+    let store: JobStore = JobStore.new()
+    store.insert(make_store_job("id1", Option.Some("Server"), Option.None))
+    assert store.find_by_name("server").is_none()
+    assert store.find_by_name("Server").is_some()
+}
+
+test "store find by name missing" {
+    let store: JobStore = JobStore.new()
+    assert store.find_by_name("nothing").is_none()
+}
+
+test "store list workspace all" {
+    let store: JobStore = JobStore.new()
+    store.insert(make_store_job("id1", Option.None, Option.Some("ws1")))
+    store.insert(make_store_job("id2", Option.None, Option.Some("ws2")))
+    store.insert(make_store_job("id3", Option.None, Option.None))
+    let all: Vec<Job> = store.list_workspace(Option.None)
+    assert all.len() == 3u64
+    assert store.list_all().len() == 3u64
+}
+
+test "store list workspace filtered" {
+    let store: JobStore = JobStore.new()
+    store.insert(make_store_job("id1", Option.None, Option.Some("ws1")))
+    store.insert(make_store_job("id2", Option.None, Option.Some("ws2")))
+    store.insert(make_store_job("id3", Option.None, Option.Some("ws1")))
+    let ws1: Vec<Job> = store.list_workspace(Option.Some("ws1"))
+    assert ws1.len() == 2u64
+    for job in ws1 {
+        assert job.workspace == Option.Some("ws1")
+    }
+}
+
+test "store list workspace keeps insertion order" {
+    let store: JobStore = JobStore.new()
+    store.insert(make_store_job("b", Option.None, Option.None))
+    store.insert(make_store_job("a", Option.None, Option.None))
+    let all: Vec<Job> = store.list_all()
+    assert all[0].id == "b"
+    assert all[1].id == "a"
+}
+
+test "store remove" {
+    let store: JobStore = JobStore.new()
+    store.insert(make_store_job("id1", Option.Some("srv"), Option.None))
+    let removed: Option<Job> = store.remove("id1")
+    assert id_of(removed) == "id1"
+    assert store.get("id1").is_none()
+    assert store.find_by_name("srv").is_none()
+    assert store.is_empty()
+}
+
+test "store remove nonexistent" {
+    let store: JobStore = JobStore.new()
+    assert store.remove("missing") is .None
+}
+
+test "store remove keeps a newer name claim" {
+    let store: JobStore = JobStore.new()
+    store.insert(make_store_job("id1", Option.Some("srv"), Option.None))
+    store.insert(make_store_job("id2", Option.Some("srv"), Option.None))
+    let _: Option<Job> = store.remove("id1")
+    assert id_of(store.find_by_name("srv")) == "id2"
+}
+
+test "store insert is idempotent per id" {
+    let store: JobStore = JobStore.new()
+    store.insert(make_store_job("id1", Option.Some("srv"), Option.None))
+    let replacement: Job = make_store_job("id1", Option.Some("srv"), Option.None)
+    replacement.state = bgrun.proto.JobState.Running
+    store.insert(replacement)
+    assert store.len() == 1
+    assert state_of(store.get("id1")) == bgrun.proto.JobState.Running
+    assert id_of(store.find_by_name("srv")) == "id1"
+}
+
+test "store replace returns the old job" {
+    let store: JobStore = JobStore.new()
+    store.insert(make_store_job("id1", Option.None, Option.None))
+    let replacement: Job = make_store_job("id1", Option.None, Option.None)
+    replacement.state = bgrun.proto.JobState.Ready
+    let old: Option<Job> = store.replace(replacement)
+    assert state_of(old) == bgrun.proto.JobState.Starting
+    assert state_of(store.get("id1")) == bgrun.proto.JobState.Ready
+}
+
+test "store empty default" {
+    let store: JobStore = JobStore.new()
+    assert store.list_workspace(Option.None).len() == 0u64
+    assert store.len() == 0
+    assert store.is_empty()
+}
+
+test "resolve id by exact id" {
+    let store: JobStore = JobStore.new()
+    store.insert(make_store_job("abcd-1234", Option.None, Option.None))
+    assert store.resolve_id("abcd-1234") == Option.Some("abcd-1234")
+}
+
+test "resolve id by exact name" {
+    let store: JobStore = JobStore.new()
+    store.insert(make_store_job("uuid-1", Option.Some("server"), Option.None))
+    assert store.resolve_id("server") == Option.Some("uuid-1")
+}
+
+test "resolve id by unique prefix" {
+    let store: JobStore = JobStore.new()
+    store.insert(make_store_job("abcdef01", Option.None, Option.None))
+    assert store.resolve_id("abcd") == Option.Some("abcdef01")
+    assert store.resolve_id("abcdef01") == Option.Some("abcdef01")
+}
+
+test "resolve id prefix needs four bytes" {
+    let store: JobStore = JobStore.new()
+    store.insert(make_store_job("abcdef01", Option.None, Option.None))
+    assert store.resolve_id("abc").is_none()
+}
+
+test "resolve id rejects ambiguous prefix" {
+    let store: JobStore = JobStore.new()
+    store.insert(make_store_job("abcd1", Option.None, Option.None))
+    store.insert(make_store_job("abcd2", Option.None, Option.None))
+    assert store.resolve_id("abcd").is_none()
+}
+
+test "resolve id prefers exact id over name" {
+    let store: JobStore = JobStore.new()
+    store.insert(make_store_job("server", Option.None, Option.None))
+    store.insert(make_store_job("uuid-2", Option.Some("server"), Option.None))
+    assert store.resolve_id("server") == Option.Some("server")
+}
+
+test "resolve id prefers exact name over prefix" {
+    let store: JobStore = JobStore.new()
+    store.insert(make_store_job("server-other", Option.None, Option.None))
+    store.insert(make_store_job("uuid-2", Option.Some("server"), Option.None))
+    assert store.resolve_id("server") == Option.Some("uuid-2")
+}
+
+test "resolve id ignores stale name index" {
+    let store: JobStore = JobStore.new()
+    store.insert(make_store_job("abcd", Option.Some("gone"), Option.None))
+    let _: Option<Job> = store.remove("abcd")
+    assert store.resolve_id("gone").is_none()
+}
+
+test "resolve id unknown query" {
+    let store: JobStore = JobStore.new()
+    assert store.resolve_id("nothing").is_none()
+}
