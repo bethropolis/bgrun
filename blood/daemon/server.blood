@@ -180,10 +180,9 @@ pub fn conn_write_bytes(conn: Conn, move data: std.bytes.Bytes) -> bool needs { 
 pub fn handle_connection(
     raw: i32,
     shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
-    cmd_ch: std.sync.Channel<DaemonMsg>,
 ) needs {
     std.sys.Fs, std.sys.Clock, std.sys.Net,
-    std.sys.ProcSys, std.os.Libc, pty.PtySys,
+    std.sys.ProcSys, std.os.Libc, pty.PtySys, std.os.EpollSys,
 } {
     let fd: std.os.Fd = std.os.from_raw(raw)
     defer std.sys.Net.close_quiet(move fd)
@@ -212,7 +211,7 @@ pub fn handle_connection(
         }
         _ => (),
     }
-    let response: str = dispatch(request.id, move request.command, shared, cmd_ch)
+    let response: str = dispatch(request.id, move request.command, shared)
     if !conn_write(conn, response) {
         return
     }
@@ -233,7 +232,7 @@ pub fn handle_connection(
         } catch {
             std.json.Bad { at: _, field: _, expected: _, found: _ } => continue,
         }
-        let out: str = dispatch(next.id, move next.command, shared, cmd_ch)
+        let out: str = dispatch(next.id, move next.command, shared)
         if !conn_write(conn, out) {
             break
         }
@@ -250,20 +249,19 @@ pub fn dispatch(
     move req_id: str,
     move command: bgrun.proto.Command,
     shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
-    cmd_ch: std.sync.Channel<DaemonMsg>,
 ) -> str needs {
     std.sys.Fs, std.sys.Clock,
-    std.sys.ProcSys, std.os.Libc, pty.PtySys,
+    std.sys.ProcSys, std.os.Libc, pty.PtySys, std.os.EpollSys,
 } {
     let cmd_name: str = command_name(command)
     let summary: str = args_summary(command)
     let response: str = match move command {
-        .Run(args) => run_command(req_id, shared, cmd_ch, move args),
+        .Run(args) => run_command(req_id, shared, move args),
         .Status { id } => status_command(req_id, shared, id),
         .List { workspace } => list_command(req_id, shared, workspace),
         .Kill(args) => kill_command(req_id, shared, move args),
         .Stop { id, timeout_ms } => stop_command(req_id, shared, id, timeout_ms),
-        .Restart { id, timeout_ms } => restart_command(req_id, shared, cmd_ch, id, timeout_ms),
+        .Restart { id, timeout_ms } => restart_command(req_id, shared, id, timeout_ms),
         .Tail(args) => tail_command(req_id, shared, move args),
         .Diff { id, lines, strip_ansi, stream, filter_regex } => {
             diff_command(req_id, shared, id, lines, strip_ansi, stream, filter_regex)
@@ -271,7 +269,7 @@ pub fn dispatch(
         .Wait { id, timeout_ms } => wait_command(req_id, shared, id, timeout_ms),
         .Send { id, data } => send_command(req_id, shared, id, data),
         .Stats { id } => stats_command(req_id, shared, id),
-        .RunGroup { jobs } => run_group_command(req_id, shared, cmd_ch, jobs),
+        .RunGroup { jobs } => run_group_command(req_id, shared, jobs),
         .Expect { id, pattern, is_regex, timeout_ms } => {
             expect_command(req_id, shared, id, pattern, is_regex, timeout_ms)
         }
@@ -345,47 +343,32 @@ pub fn snapshot_job(shared: std.sync.Shared<std.sync.Mutex<DaemonState>>, query:
 /// Sends a spawn request to the supervisor and waits for its reply.
 pub fn request_spawn(
     shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
-    cmd_ch: std.sync.Channel<DaemonMsg>,
     move args: bgrun.proto.RunArgs,
-) -> SpawnReply {
+) -> SpawnReply needs { std.os.EpollSys } {
     let reply_ch: std.sync.Channel<SpawnReply> = std.sync.Channel.unbounded<SpawnReply>()
     let reply_sink: std.sync.Sink<SpawnReply> = std.sync.Channel.sink(reply_ch)
-    send_message(cmd_ch, DaemonMsg.Spawn { args, reply: reply_sink })
+    send_message(shared, DaemonMsg.Spawn { args, reply: reply_sink })
     await_spawn_reply(shared, move reply_ch)
 }
 
 /// Sends a restart request to the supervisor and waits for its reply.
 pub fn request_restart(
     shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
-    cmd_ch: std.sync.Channel<DaemonMsg>,
     id: str,
     force: bool,
-) -> SpawnReply {
+) -> SpawnReply needs { std.os.EpollSys } {
     let reply_ch: std.sync.Channel<SpawnReply> = std.sync.Channel.unbounded<SpawnReply>()
     let reply_sink: std.sync.Sink<SpawnReply> = std.sync.Channel.sink(reply_ch)
-    send_message(cmd_ch, DaemonMsg.Restart { id: id.clone(), force, reply: reply_sink })
+    send_message(shared, DaemonMsg.Restart { id: id.clone(), force, reply: reply_sink })
     await_spawn_reply(shared, move reply_ch)
 }
 
-/// Consumes a message that could not be queued (releasing its reply sink).
-fn discard_message(move msg: DaemonMsg) {
-    match move msg {
-        .Spawn { args: _, reply } => std.sync.Sink.release(move reply),
-        .Restart { id: _, force: _, reply } => std.sync.Sink.release(move reply),
-    }
-}
-
-/// Queues one message on the supervisor channel.
-pub fn send_message(cmd_ch: std.sync.Channel<DaemonMsg>, move msg: DaemonMsg) {
-    let sink: std.sync.Sink<DaemonMsg> = std.sync.Channel.sink(cmd_ch)
-    match std.sync.Sink.send(sink, move msg) {
-        .Ok(_) => (),
-        .Err(err) => match err {
-            std.sync.SendError.Full { item } => discard_message(move item),
-            std.sync.SendError.Closed { item } => discard_message(move item),
-        },
-    }
-    std.sync.Sink.release(move sink)
+/// Queues one message for the supervisor and wakes the event loop.
+pub fn send_message(shared: std.sync.Shared<std.sync.Mutex<DaemonState>>, move msg: DaemonMsg) needs { std.os.EpollSys } {
+    shared.with_mutex { mut st: DaemonState => {
+        st.cmd_msgs.push_linear(move msg)
+        wake_supervisor(mut st)
+    } }
 }
 
 /// Waits up to ~130s for a spawn reply, bailing out on daemon shutdown.
@@ -420,10 +403,9 @@ fn await_spawn_reply(
 pub fn run_command(
     move req_id: str,
     shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
-    cmd_ch: std.sync.Channel<DaemonMsg>,
     move args: bgrun.proto.RunArgs,
-) -> str {
-    match request_spawn(shared, cmd_ch, move args) {
+) -> str needs { std.os.EpollSys } {
+    match request_spawn(shared, move args) {
         .Spawned { record } => bgrun.proto.encode_ok(req_id, move record),
         .Failed { message } => bgrun.proto.encode_error(req_id, move message),
     }
@@ -433,9 +415,8 @@ pub fn run_command(
 pub fn run_group_command(
     move req_id: str,
     shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
-    cmd_ch: std.sync.Channel<DaemonMsg>,
     move jobs: Vec<bgrun.proto.RunArgs>,
-) -> str {
+) -> str needs { std.os.EpollSys } {
     let records: Vec<bgrun.proto.JobRecord> = Vec.new()
     let errors: str = ""
     for i in 0..jobs.len() {
@@ -444,7 +425,7 @@ pub fn run_group_command(
             .None => "unnamed",
         }
         let args: bgrun.proto.RunArgs = jobs[i].clone()
-        match request_spawn(shared, cmd_ch, move args) {
+        match request_spawn(shared, move args) {
             .Spawned { record } => records.push(move record),
             .Failed { message } => {
                 errors.push("${label}: ${message}")
@@ -497,7 +478,7 @@ pub fn kill_command(
     move req_id: str,
     shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
     move args: bgrun.proto.KillArgs,
-) -> str needs { std.sys.ProcSys, std.sys.Fs, std.sys.Clock } {
+) -> str needs { std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.os.EpollSys } {
     match args.id {
         .Some(id) => {
             match kill_job(shared, id) {
@@ -540,7 +521,7 @@ pub fn kill_command(
 }
 
 /// TERM + mark Killed for one job. Returns an error message, or `.None`.
-pub fn kill_job(shared: std.sync.Shared<std.sync.Mutex<DaemonState>>, query: str) -> Option<str> needs { std.sys.ProcSys, std.sys.Fs, std.sys.Clock } {
+pub fn kill_job(shared: std.sync.Shared<std.sync.Mutex<DaemonState>>, query: str) -> Option<str> needs { std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.os.EpollSys } {
     let snap: JobSnapshot = match snapshot_job(shared, query) {
         .Some(value) => value,
         .None => return .Some("job not found"),
@@ -565,6 +546,7 @@ pub fn kill_job(shared: std.sync.Shared<std.sync.Mutex<DaemonState>>, query: str
             }
             .None => (),
         }
+        wake_supervisor(mut st)
     } }
     .None
 }
@@ -619,12 +601,11 @@ pub fn stop_command(
 pub fn restart_command(
     move req_id: str,
     shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
-    cmd_ch: std.sync.Channel<DaemonMsg>,
     id: str,
     timeout_ms: u64,
 ) -> str needs {
     std.sys.ProcSys, std.sys.Clock, std.sys.Fs,
-    std.os.Libc, pty.PtySys,
+    std.os.Libc, pty.PtySys, std.os.EpollSys,
 } {
     let job: Option<bgrun.core.Job> = job_by_query(shared, id)
     let job = match job {
@@ -648,7 +629,7 @@ pub fn restart_command(
             }
         } }
     }
-    match request_restart(shared, cmd_ch, job.id, true) {
+    match request_restart(shared, job.id, true) {
         .Spawned { record } => bgrun.proto.encode_ok(req_id, move record),
         .Failed { message } => bgrun.proto.encode_error(req_id, move message),
     }
@@ -719,7 +700,7 @@ pub fn send_command(
     shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
     query: str,
     data: str,
-) -> str {
+) -> str needs { std.os.EpollSys } {
     let job: Option<bgrun.core.Job> = job_by_query(shared, query)
     let id: str = match job {
         .Some(value) => value.id,
@@ -742,7 +723,7 @@ pub fn resize_command(
     query: str,
     cols: u16,
     rows: u16,
-) -> str {
+) -> str needs { std.os.EpollSys } {
     let snap: JobSnapshot = match snapshot_job(shared, query) {
         .Some(value) => value,
         .None => return bgrun.proto.encode_error(req_id, "job not found"),
@@ -1123,7 +1104,7 @@ pub fn handle_attach(
     shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
     query: str,
     replay: bool,
-) needs { std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.os.Libc, pty.PtySys } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.os.Libc, pty.PtySys, std.os.EpollSys } {
     let resolved: Option<str> = shared.with_mutex { mut st: DaemonState => {
         match st.store.resolve_id(query) {
             .Some(id) => match st.store.get(id) {

@@ -1,0 +1,450 @@
+namespace bgrun.daemon
+
+/// Owned pipe descriptors for one piped child.
+///
+/// The daemon polls these descriptors directly, so a piped job never needs a
+/// periodic read or exit tick. `out_src`/`err_src`/`in_src` are the matching
+/// `IoSlot` registrations while the descriptor is watched.
+pub struct PipedChild {
+    pub id: str,
+    pub pid: u32,
+    pub stdin_fd: i32,
+    pub stdout_fd: i32,
+    pub stderr_fd: i32,
+    pub out_src: std.sync.WaitSource,
+    pub err_src: std.sync.WaitSource,
+    pub in_src: std.sync.WaitSource,
+    pub pending_in: std.bytes.Bytes,
+    pub close_stdin_pending: bool,
+}
+
+/// `F_DUPFD_CLOEXEC`, used to move a pipe end above stdio before spawn.
+priv const F_DUPFD_CLOEXEC: i32 = if std.os.linux() { 1030 } else { 67 }
+
+/// Child working-directory spawn action; glibc/musl export this on current hosts.
+priv extern service SpawnDirSys {
+    fn addchdir(mut actions: std.sys.SpawnActions, path: std.ffi.CStr) -> i32 = "posix_spawn_file_actions_addchdir_np";
+}
+
+/// Moves a descriptor at or below stderr above fd 3 with close-on-exec set.
+priv fn lift_above_stdio(raw: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    if raw >= 3i32 {
+        return raw
+    }
+    loop {
+        let res: std.Result<i32, std.os.Errno> = try {
+            .Ok(std.os.Libc.fcntl(raw, F_DUPFD_CLOEXEC, 3i32)?)
+        } catch {
+            err => .Err(err),
+        }
+        match res {
+            .Ok(moved) => {
+                std.sys.close_raw(raw)
+                return moved
+            }
+            .Err(err) => {
+                if err.code == std.os.EINTR {
+                    continue
+                }
+                fail err
+            }
+        }
+    }
+}
+
+/// Creates one close-on-exec pipe and lifts both ends above stdio.
+fn new_pipe(program: str) -> std.sys.PipePair needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    let pair: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let pipe_res: std.Result<(), std.os.Errno> = try {
+        if std.os.linux() {
+            std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)?
+        } else {
+            std.sys.ProcSys.pipe(mut pair)?
+            std.sys.close_on_exec(pair.read)?
+            std.sys.close_on_exec(pair.write)?
+        }
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match pipe_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            if pair.read >= 0i32 { std.sys.close_raw(pair.read) }
+            if pair.write >= 0i32 { std.sys.close_raw(pair.write) }
+            fail std.sys.io_of(err.code, program)
+        }
+    }
+    let read_moved: i32 = try {
+        lift_above_stdio(pair.read)?
+    } catch {
+        err => {
+            std.sys.close_raw(pair.read)
+            std.sys.close_raw(pair.write)
+            fail std.sys.io_of(err.code, program)
+        }
+    }
+    pair.read = read_moved
+    let write_moved: i32 = try {
+        lift_above_stdio(pair.write)?
+    } catch {
+        err => {
+            std.sys.close_raw(pair.read)
+            std.sys.close_raw(pair.write)
+            fail std.sys.io_of(err.code, program)
+        }
+    }
+    pair.write = write_moved
+    pair
+}
+
+/// Whether `s` contains an embedded NUL byte.
+priv fn has_nul(s: str) -> bool {
+    std.text.find_byte_in(s, 0u64, s.len, 0u8) < s.len
+}
+
+/// Rejects malformed spawn inputs before creating pipes.
+priv fn validate_spawn(program: str, args: [str], cwd: str, env: [str]) fails { std.sys.IoError } {
+    if has_nul(program) || has_nul(cwd) {
+        fail std.sys.io(std.sys.IoKind.Invalid, program)
+    }
+    for i in 0..args.len() {
+        if has_nul(args[i]) {
+            fail std.sys.io(std.sys.IoKind.Invalid, program)
+        }
+    }
+    for i in 0..env.len() {
+        if has_nul(env[i]) {
+            fail std.sys.io(std.sys.IoKind.Invalid, program)
+        }
+    }
+}
+
+/// This thread's current signal mask, read without changing it.
+priv fn current_signal_mask() -> std.sys.SigSet needs { std.sys.ProcSys } {
+    let empty: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+    let old: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+    let _ = std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut empty, mut old)
+    old
+}
+
+/// Spawns a piped child in its own process group using direct pipe descriptors.
+///
+/// The child gets a fresh stdin/stdout/stderr pipe and default SIGPIPE; the
+/// parent ends are non-blocking and close-on-exec.
+pub fn spawn_piped(
+    move id: str,
+    move program: str,
+    move args: Vec<str>,
+    move cwd: str,
+    move env: Vec<str>,
+) -> PipedChild needs { std.os.Libc, std.sys.ProcSys, SpawnDirSys } fails { std.sys.IoError } {
+    if program.len == 0 {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+    let arg_slice: [str] = args.view_of()
+    let env_slice: [str] = env.view_of()
+    validate_spawn(program, arg_slice, cwd, env_slice)?
+
+    let in_pipe: std.sys.PipePair = new_pipe(program)?
+    let out_pipe: std.sys.PipePair = try {
+        new_pipe(program)?
+    } catch {
+        err => {
+            std.sys.close_raw(in_pipe.read)
+            std.sys.close_raw(in_pipe.write)
+            fail err
+        }
+    }
+    let err_pipe: std.sys.PipePair = try {
+        new_pipe(program)?
+    } catch {
+        err => {
+            std.sys.close_raw(in_pipe.read)
+            std.sys.close_raw(in_pipe.write)
+            std.sys.close_raw(out_pipe.read)
+            std.sys.close_raw(out_pipe.write)
+            fail err
+        }
+    }
+    let clean_ok: bool = false
+    defer {
+        if !clean_ok {
+            std.sys.close_raw(in_pipe.read)
+            std.sys.close_raw(in_pipe.write)
+            std.sys.close_raw(out_pipe.read)
+            std.sys.close_raw(out_pipe.write)
+            std.sys.close_raw(err_pipe.read)
+            std.sys.close_raw(err_pipe.write)
+        }
+    }
+
+    let actions: std.sys.SpawnActions = std.sys.SpawnActions { words: [0u64; 12] }
+    let init_rc: i32 = std.sys.ProcSys.actions_init(mut actions)
+    if init_rc != 0i32 {
+        fail std.sys.io_of(init_rc, program)
+    }
+    let actions_live: bool = true
+    defer {
+        if actions_live {
+            let _ = std.sys.ProcSys.actions_destroy(mut actions)
+        }
+    }
+    let dup_in: i32 = std.sys.ProcSys.actions_dup(mut actions, in_pipe.read, 0i32)
+    if dup_in != 0i32 {
+        fail std.sys.io_of(dup_in, program)
+    }
+    let dup_out: i32 = std.sys.ProcSys.actions_dup(mut actions, out_pipe.write, 1i32)
+    if dup_out != 0i32 {
+        fail std.sys.io_of(dup_out, program)
+    }
+    let dup_err: i32 = std.sys.ProcSys.actions_dup(mut actions, err_pipe.write, 2i32)
+    if dup_err != 0i32 {
+        fail std.sys.io_of(dup_err, program)
+    }
+    if cwd.len > 0 {
+        let cd_rc: i32 = provide { std.mem.Arena } {
+            try {
+                let cpath: std.ffi.CStr = std.ffi.CStr.from_str(cwd)?
+                SpawnDirSys.addchdir(mut actions, cpath)
+            } catch {
+                std.Malformed { at: _ } => std.os.EINVAL,
+            }
+        }
+        if cd_rc != 0i32 {
+            fail std.sys.io_of(cd_rc, program)
+        }
+    }
+
+    let attrs: std.sys.SpawnAttrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    let attrs_init_rc: i32 = std.sys.ProcSys.attrs_init(mut attrs)
+    if attrs_init_rc != 0i32 {
+        fail std.sys.io_of(attrs_init_rc, program)
+    }
+    let attrs_live: bool = true
+    defer {
+        if attrs_live {
+            let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+        }
+    }
+
+    let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold()
+    defer std.sys.WatchedSpawn.release(move held)
+    let child_mask: std.sys.SigSet = current_signal_mask()
+    // A child must not inherit the daemon's blocked watcher/signalfd signals.
+    let sigchld_bit: u64 = 1u64 << (std.os.SIGCHLD - 1i32).to_u64()
+    let pipe_bit: u64 = 1u64 << (std.sys.SIGPIPE - 1i32).to_u64()
+    child_mask.words[0] = child_mask.words[0] & (~(held.unblock | sigchld_bit))
+    let sigdef: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+    sigdef.words[0] = held.sigdef | pipe_bit
+    let flags: i16 = std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK
+    let f_rc: i32 = std.sys.ProcSys.attrs_flags(mut attrs, flags)
+    if f_rc != 0i32 {
+        fail std.sys.io_of(f_rc, program)
+    }
+    let g_rc: i32 = std.sys.ProcSys.attrs_pgroup(mut attrs, 0i32)
+    if g_rc != 0i32 {
+        fail std.sys.io_of(g_rc, program)
+    }
+    let s_rc: i32 = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut sigdef)
+    if s_rc != 0i32 {
+        fail std.sys.io_of(s_rc, program)
+    }
+    let m_rc: i32 = std.sys.ProcSys.attrs_sigmask(mut attrs, mut child_mask)
+    if m_rc != 0i32 {
+        fail std.sys.io_of(m_rc, program)
+    }
+
+    let argv: Vec<str> = Vec.with_capacity(args.len() + 1u64)
+    argv.push(program.clone())
+    for i in 0..args.len() {
+        argv.push(args[i].clone())
+    }
+    let pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0i32 }
+    let spawn_rc: i32 = try {
+        std.sys.ProcSys.spawn_attrs(
+            mut pid,
+            program,
+            Option.Some { value: actions },
+            Option.Some { value: attrs },
+            argv,
+            env,
+        )?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if spawn_rc != 0i32 {
+        fail std.sys.io_of(spawn_rc, program)
+    }
+
+    clean_ok = true
+    // Parent keeps the other ends; child ends close-on-exec went away at spawn.
+    std.sys.close_raw(in_pipe.read)
+    std.sys.close_raw(out_pipe.write)
+    std.sys.close_raw(err_pipe.write)
+    std.os.fcntl_nonblocking(in_pipe.write, true) ?? ()
+    std.os.fcntl_nonblocking(out_pipe.read, true) ?? ()
+    std.os.fcntl_nonblocking(err_pipe.read, true) ?? ()
+    PipedChild {
+        id,
+        pid: pid.value.to_u32(),
+        stdin_fd: in_pipe.write,
+        stdout_fd: out_pipe.read,
+        stderr_fd: err_pipe.read,
+        out_src: std.sync.WaitSource.none(),
+        err_src: std.sync.WaitSource.none(),
+        in_src: std.sync.WaitSource.none(),
+        pending_in: std.bytes.Bytes.new(),
+        close_stdin_pending: false,
+    }
+}
+
+/// Closes stdin immediately and drops any bytes still queued for it.
+pub fn close_stdin_now(mut p: PipedChild) needs { std.os.Libc } {
+    if p.stdin_fd >= 0i32 {
+        std.sys.close_raw(p.stdin_fd)
+        p.stdin_fd = -1i32
+    }
+    p.pending_in.clear()
+    p.close_stdin_pending = false
+}
+
+/// Queues bytes for the child's stdin and writes as much as the pipe accepts.
+pub fn queue_stdin(mut p: PipedChild, bytes: [u8]) needs { std.os.Libc } {
+    if p.stdin_fd < 0i32 || p.close_stdin_pending {
+        return
+    }
+    if bytes.len > 0 {
+        p.pending_in.push_bytes(bytes)
+    }
+    flush_stdin(mut p)
+}
+
+/// Marks stdin for EOF once previously queued bytes have been written.
+pub fn queue_close_stdin(mut p: PipedChild) needs { std.os.Libc } {
+    if p.stdin_fd < 0i32 {
+        return
+    }
+    p.close_stdin_pending = true
+    flush_stdin(mut p)
+}
+
+/// Attempts a non-blocking write of any queued stdin bytes.
+///
+/// When the peer is gone the queue is dropped and `close_stdin_pending` is
+/// set so the caller unregisters the descriptor before closing it.
+pub fn flush_stdin(mut p: PipedChild) needs { std.os.Libc } {
+    if p.stdin_fd < 0i32 {
+        p.pending_in.clear()
+        p.close_stdin_pending = false
+        return
+    }
+    loop {
+        let len: u64 = p.pending_in.len()
+        if len == 0u64 {
+            break
+        }
+        let view: [u8] = p.pending_in.view_of()
+        let outcome: std.Result<i64, std.os.Errno> = try {
+            .Ok(std.os.Libc.write(p.stdin_fd, view)?)
+        } catch {
+            err => .Err(err),
+        }
+        match outcome {
+            .Ok(n) => {
+                if n <= 0i64 {
+                    p.pending_in.clear()
+                    p.close_stdin_pending = true
+                    return
+                }
+                p.pending_in.consume(n.to_u64())
+            }
+            .Err(err) => {
+                if err.code == std.os.EINTR {
+                    continue
+                }
+                if err.code == std.os.EAGAIN {
+                    break
+                }
+                p.pending_in.clear()
+                p.close_stdin_pending = true
+                return
+            }
+        }
+    }
+}
+
+/// One non-blocking reap check for child `pid`.
+pub fn try_wait_pid(pid: u32) -> Option<std.sys.Exit> needs { std.sys.ProcSys } {
+    let status: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }
+    loop {
+        let outcome: std.Result<i32, std.os.Errno> = try {
+            .Ok(std.sys.ProcSys.wait(pid.to_i32(), mut status, std.sys.WNOHANG)?)
+        } catch {
+            err => .Err(err),
+        }
+        match outcome {
+            .Ok(value) => {
+                if value == pid.to_i32() {
+                    return .Some(std.sys.wait_exit(status.value))
+                }
+                if value < 0 {
+                    return .Some(std.sys.Exit.Unknown)
+                }
+                return .None
+            }
+            .Err(err) => {
+                if err.code == std.os.EINTR {
+                    continue
+                }
+                if err.code == std.os.ECHILD {
+                    return .Some(std.sys.Exit.Unknown)
+                }
+                return .None
+            }
+        }
+    }
+}
+
+/// Sends SIGKILL to a child's process group and reaps it.
+pub fn kill_and_reap_child(pid: u32) needs { std.sys.ProcSys, std.sys.Clock } {
+    if pid == 0u32 {
+        return
+    }
+    let _ = std.sys.ProcSys.kill(0i32 - pid.to_i32(), std.sys.SIGKILL)
+    let deadline: u64 = std.sys.Clock.now() + 1_000_000_000u64
+    loop {
+        if try_wait_pid(pid) is .Some(_) {
+            return
+        }
+        if std.sys.Clock.now() >= deadline {
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
+/// Closes every still-open pipe descriptor of `p` without touching slot sources.
+pub fn close_pipe_fds(mut p: PipedChild) needs { std.os.Libc } {
+    if p.stdin_fd >= 0i32 {
+        std.sys.close_raw(p.stdin_fd)
+        p.stdin_fd = -1i32
+    }
+    if p.stdout_fd >= 0i32 {
+        std.sys.close_raw(p.stdout_fd)
+        p.stdout_fd = -1i32
+    }
+    if p.stderr_fd >= 0i32 {
+        std.sys.close_raw(p.stderr_fd)
+        p.stderr_fd = -1i32
+    }
+    p.pending_in.clear()
+    p.close_stdin_pending = false
+}
+
+/// Reaps and closes a pipe child that failed setup before becoming a job.
+pub fn abort_piped(mut p: PipedChild) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    close_pipe_fds(mut p)
+    kill_and_reap_child(p.pid)
+}

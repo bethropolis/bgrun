@@ -19,19 +19,14 @@ pub struct PtySub {
     pub sink: std.sync.Sink<std.Vec<u8>>,
 }
 
-/// Linear handles owned for one job: the stdin/resize command sink and the
-/// live output subscribers.
+/// Linear handles owned for one job: the live output subscribers.
 pub struct JobHandles {
-    pub cmd: Option<std.sync.Sink<JobCmd>> = .None,
     pub log_subs: Vec<LogSub> = Vec.new(),
     pub pty_subs: Vec<PtySub> = Vec.new(),
 }
 
 /// Consumes every handle in `h`.
 pub fn release_handles(move h: JobHandles) {
-    if move h.cmd is .Some(sink) {
-        std.sync.Sink.release(move sink)
-    }
     for sub in move h.log_subs {
         std.sync.Sink.release(move sub.sink)
     }
@@ -64,6 +59,9 @@ pub struct DaemonState {
     pub runtime: std.Map<str, JobRuntime>,
     pub handles: Vec<(str, JobHandles)>,
     pub adopted: std.Map<str, u32>,
+    pub job_cmds: Vec<(str, JobCmd)>,
+    pub cmd_msgs: Vec<DaemonMsg>,
+    pub wake_fd: i32,
     pub next_sub: u64,
     pub shutting_down: bool,
     pub state_dir: str,
@@ -73,12 +71,20 @@ pub struct DaemonState {
 }
 
 /// Creates the empty shared state.
-pub fn DaemonState.new(move state_dir: str, move socket_path: str, start_ns: u64) -> DaemonState {
+pub fn DaemonState.new(
+    move state_dir: str,
+    move socket_path: str,
+    start_ns: u64,
+    wake_fd: i32,
+) -> DaemonState {
     DaemonState {
         store: bgrun.core.JobStore.new(),
         runtime: std.Map.new(),
         handles: Vec.new_linear<(str, JobHandles)>(),
         adopted: std.Map.new(),
+        job_cmds: Vec.new(),
+        cmd_msgs: Vec.new_linear<DaemonMsg>(),
+        wake_fd,
         next_sub: 1,
         shutting_down: false,
         state_dir,
@@ -88,10 +94,13 @@ pub fn DaemonState.new(move state_dir: str, move socket_path: str, start_ns: u64
     }
 }
 
-/// Consumes a state at shutdown: releases every channel endpoint it owns.
+/// Consumes a state at shutdown: releases every channel endpoint and queued reply.
 pub fn release_state(move state: DaemonState) {
     for (_, h) in move state.handles {
         release_handles(move h)
+    }
+    for msg in move state.cmd_msgs {
+        discard_message(move msg)
     }
 }
 
@@ -405,16 +414,30 @@ pub fn clear_handles(mut state: DaemonState, id: str) {
 }
 
 /// Sends `cmd` to a job's monitor, returning whether it was queued.
-pub fn send_job_cmd(mut state: DaemonState, id: str, move cmd: JobCmd) -> bool {
+pub fn send_job_cmd(mut state: DaemonState, id: str, move cmd: JobCmd) -> bool needs { std.os.EpollSys } {
     let index: u64 = handles_index(state.handles, id) ?? return false
-    if state.handles[index].1.cmd is .Some(sink) {
-        match std.sync.Sink.try_send(sink, move cmd) {
-            .Ok(_) => true,
-            .Err(_) => false,
-        }
-    } else {
-        false
+    let _ = index
+    state.job_cmds.push((id.clone(), move cmd))
+    wake_supervisor(mut state)
+    true
+}
+
+/// Writes one wake byte to an eventfd, ignoring a closed or saturated queue.
+pub fn signal_wake(fd: i32) needs { std.os.EpollSys } {
+    if fd < 0i32 {
+        return
     }
+    let one: std.os.EventFdBuf = std.os.EventFdBuf { value: 1u64 }
+    let _ = try {
+        std.os.EpollSys.eventfd_write(fd, one, 8u64)?
+    } catch {
+        std.os.Errno { code: _ } => 0i64,
+    }
+}
+
+/// Wakes the event loop after a handler changes state the supervisor watches.
+pub fn wake_supervisor(mut state: DaemonState) needs { std.os.EpollSys } {
+    signal_wake(state.wake_fd)
 }
 
 /// Delivers one structured log line to every live `StreamLogs` subscriber.

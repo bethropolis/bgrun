@@ -13,6 +13,8 @@ pub fn main() -> u8 {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
+        std.os.EpollSys,
+        SpawnDirSys,
     } {
         run_daemon()
     }
@@ -91,11 +93,97 @@ fn watched_signals() -> Vec<std.sys.Signal> {
     signals
 }
 
+/// Blocks SIGCHLD on this thread and opens a non-blocking signalfd for it.
+/// Returns -1 on non-Linux hosts or setup failure (callers fall back to timed reaping).
+fn open_sigchld_fd() -> i32 needs { std.sys.ProcSys } {
+    if !std.os.linux() {
+        return -1i32
+    }
+    let mask: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+    mask.words[0] = 1u64 << (std.os.SIGCHLD - 1i32).to_u64()
+    let old: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+    let rc: i32 = std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut mask, mut old)
+    if rc != 0i32 {
+        return -1i32
+    }
+    provide { std.os.EpollSys } {
+        let outcome: std.Result<i32, std.os.Errno> = try {
+            .Ok(std.os.EpollSys.signalfd(-1i32, mask, std.os.SFD_NONBLOCK_CLOEXEC)?)
+        } catch {
+            err => .Err(err),
+        }
+        match outcome {
+            .Ok(fd) => fd,
+            .Err(_) => -1i32,
+        }
+    }
+}
+
+/// Drains pending SIGCHLD records from `fd` without blocking.
+fn drain_sigchld_fd(fd: i32) needs { std.os.EpollSys } {
+    if fd < 0i32 {
+        return
+    }
+    let count: u64 = 0
+    while count < 64u64 {
+        let info: std.os.SignalfdSiginfo = std.os.SignalfdSiginfo { words: [0u32; 32] }
+        let outcome: std.Result<i64, std.os.Errno> = try {
+            .Ok(std.os.EpollSys.signalfd_read(fd, mut info, 128u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        match outcome {
+            .Ok(n) => {
+                if n <= 0i64 {
+                    break
+                }
+            }
+            .Err(err) => {
+                if err.code == std.os.EINTR {
+                    continue
+                }
+                break
+            }
+        }
+        count += 1
+    }
+}
+
+/// Releases setup handles after an early source-registration failure.
+fn abort_io_setup(move slot: std.sync.IoSlot) -> u8 needs { std.sys.Poll } {
+    slot.close() ?? ()
+    1
+}
+
+/// Drains pending wake events from the supervisor eventfd without blocking.
+fn drain_wake_fd(fd: i32) needs { std.os.EpollSys } {
+    if fd < 0i32 {
+        return
+    }
+    let buf: std.os.EventFdBuf = std.os.EventFdBuf { value: 0u64 }
+    loop {
+        let outcome: std.Result<i64, std.os.Errno> = try {
+            .Ok(std.os.EpollSys.eventfd_read(fd, mut buf, 8u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        match outcome {
+            .Ok(_) => (),
+            .Err(err) => {
+                if err.code == std.os.EINTR {
+                    continue
+                }
+                break
+            }
+        }
+    }
+}
+
 /// Terminates every live job (TERM, 3s, KILL) and consumes the supervisor.
 pub fn shutdown_jobs(
     move sup: Supervisor,
     shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.os.Libc, pty.PtySys } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.os.Libc, pty.PtySys } {
     let pids: Vec<u32> = shared.with_mutex { mut st: DaemonState => {
         let out: Vec<u32> = Vec.new()
         for job in st.store.list_all() {
@@ -134,9 +222,11 @@ pub fn shutdown_jobs(
 fn run_daemon() -> u8 needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Unix,
     std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.ProcSys,
-    std.os.Libc, pty.PtySys, std.tasks.Tasks, std.sys.Dns,
+    std.os.Libc, pty.PtySys, std.tasks.Tasks, std.sys.Dns, std.os.EpollSys,
+    std.sys.Poll, SpawnDirSys,
 } {
     let _ = std.sys.Env.var("BGRUN_DAEMONIZED")
+    std.sys.Process.ignore_sigpipe()
     let uid: u32 = std.os.current_euid() ?? 0
     let fallback: str = "/tmp/bgrun-${uid}"
     let state_dir: str = bgrun.core.state_dir_or(
@@ -194,64 +284,231 @@ fn run_daemon() -> u8 needs {
     }
     defer close_watcher(move watcher)
 
-    let initial: DaemonState = DaemonState.new(state_dir.clone(), socket_path.clone(), now)
+    // Block SIGCHLD before any worker threads start; a signalfd turns child
+    // exits into one wakeup instead of a polling loop.
+    let sigchld_fd: i32 = open_sigchld_fd()
+    defer {
+        if sigchld_fd >= 0i32 {
+            std.sys.close_raw(sigchld_fd)
+        }
+    }
+
+    let wake_fd: i32 = try {
+        std.os.EpollSys.eventfd(0u32, std.os.EFD_NONBLOCK_CLOEXEC)?
+    } catch {
+        std.os.Errno { code: _ } => {
+            std.sys.Stdio.eprintln("bgrun-daemon: cannot create wake eventfd")
+            return 1
+        }
+    }
+    defer std.sys.close_raw(wake_fd)
+
+    let slot: std.sync.IoSlot = std.sync.IoSlot.new()
+    let listener_src: std.sync.WaitSource = register_raw_source(
+        mut slot,
+        std.os.Fd.borrow(listener).raw_fd(),
+        std.sys.Interest.of(.Readable),
+    )
+    if !listener_src.is_valid() {
+        return abort_io_setup(move slot)
+    }
+    let wake_src: std.sync.WaitSource = register_raw_source(
+        mut slot,
+        wake_fd,
+        std.sys.Interest.of(.Readable),
+    )
+    if !wake_src.is_valid() {
+        return abort_io_setup(move slot)
+    }
+    let signals_src: std.sync.WaitSource = match std.sys.Signals.poll_fd(watcher) {
+        .Some(borrowed) => register_raw_source(
+            mut slot,
+            borrowed.raw_fd(),
+            std.sys.Interest.of(.Readable),
+        ),
+        .None => std.sync.WaitSource.none(),
+    }
+    let sigchld_src: std.sync.WaitSource = if sigchld_fd >= 0i32 {
+        register_raw_source(mut slot, sigchld_fd, std.sys.Interest.of(.Readable))
+    } else {
+        std.sync.WaitSource.none()
+    }
+
+    let initial: DaemonState = DaemonState.new(state_dir.clone(), socket_path.clone(), now, wake_fd)
     let loaded: Vec<bgrun.core.Job> = read_all_jobs(state_dir) ?? Vec.new()
     for job in move loaded {
         initial.store.insert(job)
     }
     let shared: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex(initial)
     readopt_all(shared)
-
-    let cmd_ch: std.sync.Channel<DaemonMsg> = std.sync.Channel.unbounded<DaemonMsg>()
-    // Keep one sink alive for the daemon's lifetime: minting and dropping a
-    // transient sink would otherwise close the channel.
-    let cmd_keepalive: std.sync.Sink<DaemonMsg> = std.sync.Channel.sink(cmd_ch)
     let sup: Supervisor = Supervisor.new(state_dir.clone(), now)
 
     scope {
         let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+        let sources: Vec<std.sync.WaitSource> = Vec.with_capacity(256)
+        let targets: Vec<EventTarget> = Vec.with_capacity(256)
         let stop: bool = false
         while !stop {
-            // Signals: INT/TERM stop, HUP is deliberately swallowed.
-            match std.sys.Signals.try_recv(watcher) ?? .None {
-                .Some(sig) => match sig {
-                    .Int | .Term => stop = true,
-                    .Hup => (),
-                    _ => (),
-                },
-                .None => (),
-            }
-            // Idle auto-shutdown: only when no job is alive.
-            let active: u64 = shared.with_mutex { mut st: DaemonState => alive_count(st) }
-            if active > 0 {
-                shared.with_mutex { mut st: DaemonState => touch(mut st, std.sys.Clock.now()) }
-            } else if idle_secs > 0 {
-                let last: u64 = shared.with_mutex { mut st: DaemonState => st.last_activity_ns }
-                if std.sys.Clock.now() - last >= idle_secs * 1_000_000_000 {
-                    stop = true
+            sync_sources(mut slot, mut sup)
+            let now_loop: u64 = std.sys.Clock.now()
+            let has_handles: bool = sup.metas.len() > 0u64
+                || sup.pipes.len() > 0u64
+                || sup.ptys.len() > 0u64
+            if idle_secs > 0u64 && !has_handles {
+                let (last, adopted) = shared.with_mutex { mut st: DaemonState => {
+                    (st.last_activity_ns, st.adopted.len() > 0u64)
+                } }
+                if !adopted && now_loop >= last && now_loop - last >= idle_secs * 1_000_000_000u64 {
+                    break
                 }
             }
-            // Accept pending connections.
-            let accepted: u64 = 0
-            while accepted < 64 {
-                let client: Option<std.os.Fd> = try {
-                    .Some(std.sys.Unix.accept(listener)?)
-                } catch {
-                    std.sys.IoError { kind: _, path: _ } => .None,
+
+            sources.clear()
+            targets.clear()
+            sources.push(listener_src)
+            targets.push(EventTarget.Listener)
+            if signals_src.is_valid() {
+                sources.push(signals_src)
+                targets.push(EventTarget.Signals)
+            }
+            if sigchld_src.is_valid() {
+                sources.push(sigchld_src)
+                targets.push(EventTarget.Sigchld)
+            }
+            sources.push(wake_src)
+            targets.push(EventTarget.Wake)
+            for i in 0..sup.pipes.len() {
+                if sup.pipes[i].out_src.is_valid() {
+                    sources.push(sup.pipes[i].out_src)
+                    targets.push(EventTarget.PipeOut { index: i })
                 }
-                match client {
-                    .Some(fd) => {
-                        let raw: i32 = std.os.into_raw(move fd)
-                        let cfd: std.os.Fd = std.os.from_raw(raw)
-                        std.sys.Net.set_nonblocking(cfd, true) ?? ()
-                        let _ = std.os.into_raw(move cfd)
-                        handles.push_linear(fork { handle_connection(raw, shared, cmd_ch) })
+                if sup.pipes[i].err_src.is_valid() {
+                    sources.push(sup.pipes[i].err_src)
+                    targets.push(EventTarget.PipeErr { index: i })
+                }
+                if sup.pipes[i].in_src.is_valid() {
+                    sources.push(sup.pipes[i].in_src)
+                    targets.push(EventTarget.PipeIn { index: i })
+                }
+            }
+            for i in 0..sup.metas.len() {
+                if sup.metas[i].pty_src.is_valid() {
+                    sources.push(sup.metas[i].pty_src)
+                    targets.push(EventTarget.Pty { index: i })
+                }
+            }
+
+            let deadline: Option<u64> = next_deadline(
+                sup,
+                shared,
+                idle_secs,
+                !signals_src.is_valid(),
+                !sigchld_src.is_valid(),
+                now_loop,
+            )
+            let waited: Option<u32> = try {
+                std.sync.wait_any(mut slot, sources.view_of(), deadline)?
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => Option.None,
+                std.tasks.Cancelled {} => Option.None,
+            }
+
+            let run_due: bool = false
+            match waited {
+                .Some(index) => {
+                    let at: u64 = index.to_u64()
+                    if at >= targets.len() {
+                        run_due = true
+                    } else {
+                        match targets[at] {
+                            EventTarget.Listener => {
+                                let accepted: u64 = 0
+                                while accepted < 64u64 {
+                                    let client: Option<std.os.Fd> = try {
+                                        .Some(std.sys.Unix.accept(listener)?)
+                                    } catch {
+                                        std.sys.IoError { kind: _, path: _ } => .None,
+                                    }
+                                    match client {
+                                        .Some(fd) => {
+                                            let raw: i32 = std.os.into_raw(move fd)
+                                            let cfd: std.os.Fd = std.os.from_raw(raw)
+                                            std.sys.Net.set_nonblocking(cfd, true) ?? ()
+                                            let _ = std.os.into_raw(move cfd)
+                                            handles.push_linear(fork { handle_connection(raw, shared) })
+                                            accepted += 1
+                                        }
+                                        .None => break,
+                                    }
+                                }
+                            }
+                            EventTarget.Signals => {
+                                loop {
+                                    match std.sys.Signals.try_recv(watcher) ?? .None {
+                                        .Some(sig) => match sig {
+                                            .Int | .Term => stop = true,
+                                            .Hup => (),
+                                            _ => (),
+                                        },
+                                        .None => break,
+                                    }
+                                }
+                            }
+                            EventTarget.Sigchld => {
+                                drain_sigchld_fd(sigchld_fd)
+                                reap_children(mut sup, mut slot, shared, mut scratch)
+                                run_due = true
+                            }
+                            EventTarget.Wake => {
+                                drain_wake_fd(wake_fd)
+                                drain_cmd_messages(mut sup, shared)
+                                drain_job_commands(mut sup, mut slot, shared)
+                                run_due = true
+                            }
+                            EventTarget.PipeOut { index } => {
+                                drain_pipe_stream(mut sup, mut slot, shared, index, false, mut scratch)
+                            }
+                            EventTarget.PipeErr { index } => {
+                                drain_pipe_stream(mut sup, mut slot, shared, index, true, mut scratch)
+                            }
+                            EventTarget.PipeIn { index } => {
+                                flush_pipe_stdin(mut sup, mut slot, index)
+                            }
+                            EventTarget.Pty { index } => {
+                                if drain_pty(mut sup, mut slot, shared, index, mut scratch) {
+                                    run_due = true
+                                }
+                            }
+                        }
                     }
-                    .None => break,
+                }
+                .None => run_due = true,
+            }
+
+            if stop {
+                break
+            }
+            if run_due {
+                if !signals_src.is_valid() {
+                    loop {
+                        match std.sys.Signals.try_recv(watcher) ?? .None {
+                            .Some(sig) => match sig {
+                                .Int | .Term => stop = true,
+                                .Hup => (),
+                                _ => (),
+                            },
+                            .None => break,
+                        }
+                    }
+                }
+                if !sigchld_src.is_valid() {
+                    reap_children(mut sup, mut slot, shared, mut scratch)
+                }
+                if !stop {
+                    run_scheduled(mut sup, shared)
                 }
             }
-            supervisor_tick(mut sup, shared, cmd_ch)
-            std.sys.Clock.sleep(std.time.millis(2))
         }
         shared.with_mutex { mut st: DaemonState => st.shutting_down = true }
         shutdown_jobs(move sup, shared)
@@ -260,11 +517,7 @@ fn run_daemon() -> u8 needs {
 
     std.sys.Fs.remove(socket_path) ?? ()
     std.sys.Fs.remove(bgrun.core.pidfile_path(state_dir)) ?? ()
-    std.sync.Sink.release(move cmd_keepalive)
-    let leftover: Vec<DaemonMsg> = std.sync.Channel.into_vec(move cmd_ch)
-    for msg in move leftover {
-        discard_message(move msg)
-    }
+    slot.close() ?? ()
     std.sync.Shared.release_mutex_with(move shared) { move value =>
         release_state(move value)
     }

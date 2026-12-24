@@ -26,7 +26,7 @@ pub fn readopt_all(shared: std.sync.Shared<std.sync.Mutex<DaemonState>>) needs {
 }
 
 /// Polls re-adopted orphan pids every two seconds.
-fn tick_orphans(
+pub fn tick_orphans(
     mut sup: Supervisor,
     shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.ProcSys } {

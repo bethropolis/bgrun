@@ -58,9 +58,17 @@ socket until the client disconnects.
 
 ### Job supervision
 
-One daemon process supervises every job from a single tick loop over its piped
-and PTY child tables, with channels carrying stdin/close/resize commands. There
-are no per-job async tasks. Jobs move through
+One daemon process supervises every job from a single event loop built on
+`std.sync.IoSlot` and `wait_any`: the listener, signal watcher, Linux `SIGCHLD`
+signalfd, wake eventfd, child pipes, and PTY masters are readiness sources, and
+absolute deadlines drive readiness, health, restart, runtime, RSS, and
+kill-escalation timers. There is no fixed tick loop; when idle the daemon burns
+no CPU (only a once-per-second scope-cancellation recheck wakes it).
+
+Piped children use raw POSIX pipes with nonblocking parent ends and
+`posix_spawnp`; PTYs use the shared `pty` package. Connection handlers and job
+commands enqueue work in shared state and wake the supervisor through one
+eventfd, so there are no per-job async tasks. Jobs move through
 `starting -> running -> ready -> exited/crashed/killed`, with restart policies
 `never`, `on-crash`, `on-failure`, and `always`, plus backoff and max-retries.
 Jobs get a PTY by default (`--piped`/`--no-pty` for pipes). cgroup v2 memory,
@@ -159,7 +167,8 @@ then `bgrun run web`.
   autostart goes through `sh`/`setsid`.
 - Job ids are random hex shaped like UUIDs, not RFC 4122 (version/variant bits
   are not set).
-- Supervision is a tick loop, not per-job async tasks.
+- Supervision is a single event-driven loop rather than per-job async tasks;
+  non-Linux hosts fall back to timed signal/reap checks.
 - `Stats.cpu_pct` is a lifetime average, not an instantaneous sample.
 - `BGRUN_LOG` is not ported.
 - `attach` does not forward `SIGWINCH` resizes, and `wait`/`expect` lack a
