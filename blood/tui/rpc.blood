@@ -167,7 +167,9 @@ pub fn read_line_exact(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } fails
     let one: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
     loop {
         one.clear()
-        let n: u64 = std.sys.Net.recv(fd, mut one)?
+        // `Net.recv` caps at READ_SPARE regardless of `one`'s capacity, which would
+        // swallow replay bytes after the ack; bound the read to exactly one byte.
+        let n: u64 = std.sys.Net.recv_upto(fd, mut one, 1u64)?
         if n == 0u64 {
             return .None
         }
@@ -276,7 +278,9 @@ pub fn fetch_stats(socket: str, job: str, id: str) -> bgrun.proto.ResourceStats 
 
 /// The last `lines` log lines of one job.
 pub fn tail_lines(socket: str, job: str, lines: u64, id: str) -> bgrun.proto.TailResult needs { std.sys.Unix, std.sys.Net } fails { RpcError } {
-    let args: bgrun.proto.TailArgs = bgrun.proto.TailArgs { id: job.clone(), lines }
+    // The logs overlay is plain text, so strip terminal escapes server-side
+    // instead of letting control fragments leak into the modal.
+    let args: bgrun.proto.TailArgs = bgrun.proto.TailArgs { id: job.clone(), lines }.stripping_ansi()
     decode_data<bgrun.proto.TailResult>(call(socket, id, bgrun.proto.Command.Tail(args))?)?
 }
 
@@ -627,6 +631,20 @@ fn stream_chunk(fd: std.os.Fd, id: str, tx: std.sync.Channel<DaemonEvent>, waker
     true
 }
 
+/// Emits one decoded log-stream line as stage bytes.
+fn emit_log_line(line: str, id: str, tx: std.sync.Channel<DaemonEvent>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    let parsed: bgrun.proto.LogLine = try {
+        std.json.decode<bgrun.proto.LogLine>(line)?
+    } catch {
+        std.json.Bad { .. } => return,
+    }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(parsed.content.len() + 2u64)
+    bytes.push_bytes(parsed.content)
+    bytes.push_bytes("\r\n")
+    let _ = tx.send(DaemonEvent.Bytes { id: id.clone(), bytes })
+    let _ = waker.wake()
+}
+
 /// Reads and forwards one NDJSON line of the log stream.
 fn stream_log_line(fd: std.os.Fd, mut reader: LineReader, id: str, tx: std.sync.Channel<DaemonEvent>, waker: terminal.Waker) -> bool needs { std.sys.Net, terminal.TermWakeSys } {
     let maybe: Option<str> = try {
@@ -638,16 +656,7 @@ fn stream_log_line(fd: std.os.Fd, mut reader: LineReader, id: str, tx: std.sync.
         .Some(line) => line,
         .None => return false,
     }
-    let parsed: bgrun.proto.LogLine = try {
-        std.json.decode<bgrun.proto.LogLine>(line)?
-    } catch {
-        std.json.Bad { .. } => return true,
-    }
-    let bytes: Vec<u8> = Vec.with_capacity<u8>(parsed.content.len() + 2u64)
-    bytes.push_bytes(parsed.content)
-    bytes.push_bytes("\r\n")
-    let _ = tx.send(DaemonEvent.Bytes { id: id.clone(), bytes })
-    let _ = waker.wake()
+    emit_log_line(line, id, tx, waker)
     true
 }
 
@@ -784,6 +793,16 @@ fn serve_stream(
             },
             .Err(.Empty) => (),
             .Err(.Closed) => break,
+        }
+        // The StreamLogs ack read may have buffered replayed lines after the
+        // newline; drain those before polling the socket for more.
+        if kind is .Logs {
+            loop {
+                match logs.take_line() {
+                    .Some(line) => emit_log_line(line, id, tx, waker),
+                    .None => break,
+                }
+            }
         }
         events.clear()
         let ready: u64 = try {
