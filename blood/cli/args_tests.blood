@@ -1,0 +1,156 @@
+namespace bgrun.cli
+
+test "global flags parse before and after a subcommand" {
+    let before = cli.parse<bgrun.cli.Cli>(["--json", "list", "--workspace", "w"])?
+    assert before.globals.json
+    match before.command {
+        .List { globals, workspace } => {
+            assert !globals.json
+            assert workspace == .Some("w")
+        },
+        _ => assert false,
+    }
+    let after = cli.parse<bgrun.cli.Cli>(["list", "--json"])?
+    assert !after.globals.json
+    match after.command {
+        .List { globals, .. } => assert globals.json,
+        _ => assert false,
+    }
+}
+
+test "no subcommand selects the root default" {
+    let parsed = cli.parse<bgrun.cli.Cli>(["-i"])?
+    assert parsed.globals.interactive
+    assert parsed.command is .Default
+}
+
+test "run captures the child command verbatim after the first operand" {
+    let parsed = cli.parse<bgrun.cli.Cli>(["run", "--name", "x", "echo", "-n", "hi"])?
+    match parsed.command {
+        .Run { options, .. } => {
+            assert options.name == .Some("x")
+            assert options.cmd.len() == 3u64
+            assert options.cmd.get(0)? == "echo"
+            assert options.cmd.get(1)? == "-n"
+            assert options.cmd.get(2)? == "hi"
+        },
+        _ => assert false,
+    }
+}
+
+test "run parses its resource and readiness flags" {
+    let parsed = cli.parse<bgrun.cli.Cli>([
+        "run",
+        "--ready-when", "up",
+        "--restart", "on-failure",
+        "--backoff", "5s",
+        "--max-retries", "3",
+        "--log-max-size", "10M",
+        "--memory-max", "512M",
+        "--cpu-quota", "50",
+        "--pids-max", "64",
+        "--max-rss", "128",
+        "--max-runtime", "30s",
+        "--env", "A=1",
+        "--env", "B=2",
+        "-C", "/tmp",
+        "--wait",
+        "sleep 10",
+    ])?
+    match parsed.command {
+        .Run { options, .. } => {
+            assert options.ready_when == .Some("up")
+            assert options.restart == .Some("on-failure")
+            assert options.backoff == .Some("5s")
+            assert options.max_retries == .Some(3u32)
+            assert options.log_max_size == .Some("10M")
+            assert options.memory_max == .Some("512M")
+            assert options.cpu_quota == .Some(50u32)
+            assert options.pids_max == .Some(64u32)
+            assert options.max_rss == .Some(128u64)
+            assert options.max_runtime == .Some("30s")
+            assert options.env.len() == 2u64
+            assert options.cwd == .Some("/tmp")
+            assert options.wait
+            assert options.cmd.len() == 1u64
+        },
+        _ => assert false,
+    }
+}
+
+test "tail and send defaults" {
+    let parsed = cli.parse<bgrun.cli.Cli>(["tail", "job"])?
+    match parsed.command {
+        .Tail { lines, digest, .. } => {
+            assert lines == 20u64
+            assert !digest
+        },
+        _ => assert false,
+    }
+    let sent = cli.parse<bgrun.cli.Cli>(["send", "job", "hello"])?
+    match sent.command {
+        .Send { data, enter, .. } => {
+            assert data == .Some("hello")
+            assert !enter
+        },
+        _ => assert false,
+    }
+    let enter = cli.parse<bgrun.cli.Cli>(["send", "job", "--enter"])?
+    match enter.command {
+        .Send { data, enter, .. } => {
+            assert data == .None
+            assert enter
+        },
+        _ => assert false,
+    }
+}
+
+test "skill install nests its subcommand" {
+    let parsed = cli.parse<bgrun.cli.Cli>(["skill", "install", "opencode", "-p"])?
+    match parsed.command {
+        .Skill { command, .. } => match command {
+            .Install { target, project } => {
+                assert target == "opencode"
+                assert project
+            },
+        },
+        _ => assert false,
+    }
+}
+
+test "stop and wait defaults are 10s and 60s" {
+    let stopped = cli.parse<bgrun.cli.Cli>(["stop", "job"])?
+    match stopped.command {
+        .Stop { timeout, .. } => assert timeout == "10s",
+        _ => assert false,
+    }
+    let waited = cli.parse<bgrun.cli.Cli>(["wait", "job"])?
+    match waited.command {
+        .Wait { timeout, .. } => assert timeout == "60s",
+        _ => assert false,
+    }
+}
+
+test "piped and pty conflict is refused" {
+    let parsed: Option<bgrun.cli.Cli> = try {
+        Option.Some(cli.parse<bgrun.cli.Cli>(["run", "--pty", "--piped", "x"])?)
+    } catch {
+        cli.Usage { .. } => Option.None,
+    }
+    match parsed {
+        .None => (),
+        .Some(_) => assert false,
+    }
+}
+
+test "flags after the first run operand belong to the child" {
+    let parsed = cli.parse<bgrun.cli.Cli>(["run", "echo", "--name", "x"])?
+    match parsed.command {
+        .Run { options, .. } => {
+            assert options.name == .None
+            assert options.cmd.len() == 3u64
+            assert options.cmd.get(1)? == "--name"
+        },
+        _ => assert false,
+    }
+}

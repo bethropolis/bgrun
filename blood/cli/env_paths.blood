@@ -1,0 +1,30 @@
+namespace bgrun.cli
+
+/// The per-user fallback directory used when XDG variables are unusable.
+pub fn fallback_dir() -> str {
+    let uid: u32 = std.os.current_euid() ?? 0u32
+    "/tmp/bgrun-${uid}"
+}
+
+/// `$XDG_DATA_HOME/bgrun` (when absolute) or `$HOME/.local/share/bgrun`,
+/// falling back to `/tmp/bgrun-<euid>`.
+pub fn state_dir() -> str needs { std.sys.Env } {
+    bgrun.core.state_dir_or(
+        std.sys.Env.var_non_empty("XDG_DATA_HOME"),
+        std.sys.Env.var_non_empty("HOME"),
+        bgrun.cli.fallback_dir(),
+    )
+}
+
+/// `$XDG_RUNTIME_DIR/bgrun/daemon.sock` or `/tmp/bgrun-<euid>/daemon.sock`.
+pub fn socket_path() -> str needs { std.sys.Env } {
+    bgrun.core.socket_path_from(
+        std.sys.Env.var_non_empty("XDG_RUNTIME_DIR"),
+        bgrun.cli.fallback_dir(),
+    )
+}
+
+/// The daemon's own log file under the state directory.
+pub fn daemon_log_path() -> str needs { std.sys.Env } {
+    bgrun.core.daemon_log_path(bgrun.cli.state_dir())
+}

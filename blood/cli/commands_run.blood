@@ -1,0 +1,355 @@
+namespace bgrun.cli
+
+/// Returns `first` when present, else `second`.
+pub fn or_opt<T: std.Clone>(first: Option<T>, second: Option<T>) -> Option<T> {
+    match first {
+        .Some(value) => .Some(value.clone()),
+        .None => second.clone(),
+    }
+}
+
+/// Resolves the effective PTY mode: explicit flags win, then sandbox forces
+/// piped mode, then bgrun.toml, then the PTY-by-default rule.
+pub fn resolve_pty(explicit: Option<bool>, sandbox: bool, configured: Option<bool>) -> bool fails { bgrun.cli.CliError } {
+    match explicit {
+        .Some(true) => {
+            if sandbox {
+                fail bgrun.cli.CliError { message: "--sandbox requires piped mode and cannot be combined with --pty" }
+            }
+            true
+        }
+        .Some(mode) => mode,
+        .None => {
+            if sandbox {
+                false
+            } else {
+                configured ?? true
+            }
+        }
+    }
+}
+
+/// Parses `--env KEY=VAL` entries into a map.
+pub fn parse_env_list(entries: Vec<str>) -> std.Map<str, str> fails { bgrun.cli.CliError } {
+    let out: std.Map<str, str> = std.Map.new()
+    for entry in entries {
+        let at: u64 = try {
+            std.text.find(entry, "=")?
+        } catch {
+            std.NotFound { .. } => fail bgrun.cli.CliError { message: "invalid --env \"${entry}\": expected KEY=VAL" },
+        }
+        let key: str = entry[0..at].clone()
+        if key.is_empty() {
+            fail bgrun.cli.CliError { message: "invalid --env \"${entry}\": key must not be empty" }
+        }
+        let value: str = entry[at + 1..].clone()
+        out.insert(key, value)
+    }
+    out
+}
+
+/// Resolves `--restart`/`--backoff` into a restart policy.
+pub fn resolve_restart_policy(restart: Option<str>, backoff: Option<str>) -> Option<bgrun.proto.RestartPolicy> fails { bgrun.cli.CliError } {
+    let backoff_ms: u64 = match backoff {
+        .Some(text) => bgrun.cli.parse_duration_arg(text)?,
+        .None => 2000u64,
+    }
+    match restart {
+        .Some(text) => {
+            if text == "never" {
+                .Some(bgrun.proto.RestartPolicy.Never)
+            } else if text == "on-crash" {
+                .Some(bgrun.proto.RestartPolicy.OnCrash { backoff_ms })
+            } else if text == "on-failure" {
+                .Some(bgrun.proto.RestartPolicy.OnFailure { backoff_ms })
+            } else if text == "always" {
+                .Some(bgrun.proto.RestartPolicy.Always { backoff_ms })
+            } else {
+                fail bgrun.cli.CliError { message: "invalid restart policy: \"${text}\" (expected 'never', 'on-crash', 'on-failure' or 'always')" }
+            }
+        }
+        .None => Option.None,
+    }
+}
+
+/// Collects terminal and locale variables inherited by new jobs.
+pub fn terminal_env() -> std.Map<str, str> needs { std.sys.Env } {
+    let env: std.Map<str, str> = std.Map.new()
+    for pair in std.sys.Env.vars() {
+        let (key, value) = pair
+        if key == "TERM" || key == "COLORTERM" || key == "LANG" || std.text.starts_with(key.clone(), "LC_") {
+            env.insert(key.clone(), value.clone())
+        }
+    }
+    env
+}
+
+/// `bgrun run`: resolves config and flags, starts the job, optionally waits.
+pub fn run_cmd(move options: bgrun.cli.RunOptions, json: bool) needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let name: Option<str> = options.name
+    let workspace: Option<str> = options.workspace
+    let ready_when: Option<str> = options.ready_when
+    let ready_when_regex: Option<str> = options.ready_when_regex
+    let ready_when_port: Option<u16> = options.ready_when_port
+    let ready_when_url: Option<str> = options.ready_when_url
+    let ready_when_file: Option<str> = options.ready_when_file
+    let after: Option<str> = options.after
+    let sandbox: bool = options.sandbox
+    let cwd_flag: Option<str> = options.cwd
+    let replace: bool = options.replace
+    let want_wait: bool = options.wait
+    let wait_timeout: str = options.wait_timeout
+
+    let socket: str = bgrun.cli.socket_path()
+    bgrun.cli.ensure_daemon_running(socket)?
+
+    let effective_name: Option<str> = name
+    let effective_workspace: Option<str> = workspace
+    let effective_ready_when: Option<str> = ready_when
+    let effective_ready_regex: Option<str> = ready_when_regex
+    let effective_ready_port: Option<u16> = ready_when_port
+    let effective_ready_url: Option<str> = ready_when_url
+    let effective_ready_file: Option<str> = ready_when_file
+    let effective_after: Option<str> = after
+    let effective_cwd: Option<str> = cwd_flag
+    let effective_sandbox: bool = sandbox
+    let effective_cmd: Vec<str> = options.cmd
+
+    let resolved: Option<bgrun.proto.RunArgs> = if effective_cmd.len() == 1u64 {
+        let only: str = match effective_cmd.get_view(0) {
+            .Some(word) => word.to_owned(),
+            .None => "",
+        }
+        bgrun.cli.resolve_from_config(only)
+    } else {
+        Option.None
+    }
+
+    let effective_pty_configured: Option<bool> = Option.None
+    if resolved is .Some(cfg) {
+        effective_cmd = cfg.cmd.clone()
+        effective_name = bgrun.cli.or_opt(effective_name, cfg.name.clone())
+        effective_workspace = bgrun.cli.or_opt(effective_workspace, cfg.workspace.clone())
+        effective_after = bgrun.cli.or_opt(effective_after, cfg.after.clone())
+        effective_cwd = bgrun.cli.or_opt(effective_cwd, cfg.cwd.clone())
+        effective_sandbox = effective_sandbox || cfg.sandbox
+        effective_pty_configured = .Some(cfg.pty)
+        let no_ready_flags: bool = effective_ready_when is .None
+            && effective_ready_regex is .None
+            && effective_ready_port is .None
+            && effective_ready_url is .None
+            && effective_ready_file is .None
+        if no_ready_flags {
+            match cfg.readiness.clone() {
+                .Some(bgrun.proto.ReadinessStrategy.LogPattern(pattern)) => effective_ready_when = .Some(pattern),
+                .Some(bgrun.proto.ReadinessStrategy.LogPatternRegex(pattern)) => effective_ready_regex = .Some(pattern),
+                .Some(bgrun.proto.ReadinessStrategy.TcpPort(port)) => effective_ready_port = .Some(port),
+                .Some(bgrun.proto.ReadinessStrategy.HttpPoll(url)) => effective_ready_url = .Some(url),
+                .Some(bgrun.proto.ReadinessStrategy.FileExists(path)) => effective_ready_file = .Some(path),
+                .None => (),
+            }
+        }
+    }
+
+    let explicit_pty: Option<bool> = if options.piped {
+        .Some(false)
+    } else if options.pty {
+        .Some(true)
+    } else {
+        Option.None
+    }
+    let effective_pty: bool = bgrun.cli.resolve_pty(explicit_pty, effective_sandbox, effective_pty_configured)?
+
+    if effective_cmd.is_empty() {
+        fail bgrun.cli.CliError { message: "run: a command is required" }
+    }
+
+    // A single-word command that did not match bgrun.toml runs through the shell.
+    if effective_cmd.len() == 1u64 {
+        let script: str = match effective_cmd.get_view(0) {
+            .Some(word) => word.to_owned(),
+            .None => "",
+        }
+        effective_cmd = ["sh", "-c", script]
+    }
+
+    if replace && effective_name is .None {
+        fail bgrun.cli.CliError { message: "run: --replace requires --name" }
+    }
+    if want_wait {
+        let _validated: u64 = bgrun.cli.parse_duration_arg(wait_timeout)?
+    }
+
+    let client: DaemonClient = bgrun.cli.connect(socket)?
+    defer { bgrun.cli.shutdown(mut client) }
+
+    if replace {
+        match effective_name {
+            .Some(target) => {
+                let kill_args: bgrun.proto.KillArgs = bgrun.proto.KillArgs { id: .Some(target.clone()), workspace: Option.None }
+                try {
+                    let _ = bgrun.cli.rpc(mut client, bgrun.proto.Command.Kill(kill_args))?
+                } catch {
+                    bgrun.cli.CliError { .. } => (),
+                    std.sys.IoError { .. } => (),
+                    std.Malformed { .. } => (),
+                    std.json.Bad { .. } => (),
+                    std.os.Errno { .. } => (),
+                }
+            }
+            .None => (),
+        }
+    }
+
+    // Environment: terminal/locale defaults, explicit --env, then config
+    // entries only where nothing was set yet.
+    let env: std.Map<str, str> = bgrun.cli.terminal_env()
+    let explicit_env: std.Map<str, str> = bgrun.cli.parse_env_list(options.env)?
+    for pair in explicit_env.into_entries() {
+        let (key, value) = pair
+        env.insert(key.clone(), value.clone())
+    }
+    if resolved is .Some(cfg) {
+        for pair in cfg.env.clone().into_entries() {
+            let (key, value) = pair
+            if env.lookup_str(key.clone()) is .None {
+                env.insert(key.clone(), value.clone())
+            }
+        }
+    }
+
+    let restart: Option<bgrun.proto.RestartPolicy> = bgrun.cli.resolve_restart_policy(options.restart, options.backoff)?
+    let readiness: Option<bgrun.proto.ReadinessStrategy> = if move effective_ready_regex is .Some(pattern) {
+        .Some(bgrun.proto.ReadinessStrategy.LogPatternRegex(pattern))
+    } else if move effective_ready_when is .Some(pattern) {
+        .Some(bgrun.proto.ReadinessStrategy.LogPattern(pattern))
+    } else if move effective_ready_port is .Some(port) {
+        .Some(bgrun.proto.ReadinessStrategy.TcpPort(port))
+    } else if move effective_ready_url is .Some(url) {
+        .Some(bgrun.proto.ReadinessStrategy.HttpPoll(url))
+    } else if move effective_ready_file is .Some(path) {
+        .Some(bgrun.proto.ReadinessStrategy.FileExists(path))
+    } else {
+        Option.None
+    }
+    let health_check: Option<bgrun.proto.ReadinessStrategy> = match move options.health_check_url {
+        .Some(url) => .Some(bgrun.proto.ReadinessStrategy.HttpPoll(url)),
+        .None => match options.health_check_port {
+            .Some(port) => .Some(bgrun.proto.ReadinessStrategy.TcpPort(port)),
+            .None => Option.None,
+        },
+    }
+    let cwd: Option<str> = match effective_cwd {
+        .Some(dir) => .Some(dir),
+        .None => .Some(bgrun.cli.cwd()),
+    }
+    let log_max_size: Option<u64> = match options.log_max_size {
+        .Some(text) => .Some(bgrun.cli.parse_size_arg(text)?),
+        .None => Option.None,
+    }
+    match options.log_keep {
+        .Some(keep) => {
+            if keep == 0u32 {
+                fail bgrun.cli.CliError { message: "invalid --log-keep 0: must retain at least one rotated file" }
+            }
+        }
+        .None => (),
+    }
+    let memory_max: Option<u64> = match options.memory_max {
+        .Some(text) => .Some(bgrun.cli.parse_size_arg(text)?),
+        .None => Option.None,
+    }
+    match options.cpu_quota {
+        .Some(pct) => {
+            if pct == 0u32 {
+                fail bgrun.cli.CliError { message: "invalid --cpu-quota 0: must be at least 1 (percent of one CPU)" }
+            }
+        }
+        .None => (),
+    }
+    match options.pids_max {
+        .Some(max) => {
+            if max == 0u32 {
+                fail bgrun.cli.CliError { message: "invalid --pids-max 0: must allow at least one task" }
+            }
+        }
+        .None => (),
+    }
+    if effective_sandbox {
+        match readiness {
+            .Some(bgrun.proto.ReadinessStrategy.TcpPort(_)) | .Some(bgrun.proto.ReadinessStrategy.HttpPoll(_)) => {
+                fail bgrun.cli.CliError { message: "--sandbox cannot be combined with network readiness (--ready-when-port/--ready-when-url)" }
+            }
+            _ => (),
+        }
+        match health_check {
+            .Some(bgrun.proto.ReadinessStrategy.TcpPort(_)) | .Some(bgrun.proto.ReadinessStrategy.HttpPoll(_)) => {
+                fail bgrun.cli.CliError { message: "--sandbox cannot be combined with network health checks" }
+            }
+            _ => (),
+        }
+        if options.allocate_port is .Some(_) {
+            fail bgrun.cli.CliError { message: "--sandbox cannot be combined with --allocate-port" }
+        }
+    }
+
+    let args: bgrun.proto.RunArgs = bgrun.proto.RunArgs {
+        cmd: effective_cmd,
+        name: effective_name,
+        workspace: effective_workspace,
+        readiness,
+        restart,
+        max_retries: options.max_retries,
+        log_max_size,
+        log_keep: options.log_keep,
+        memory_max,
+        cpu_quota: options.cpu_quota,
+        pids_max: options.pids_max,
+        sandbox: effective_sandbox,
+        pty: effective_pty,
+        max_runtime_ms: match options.max_runtime {
+            .Some(text) => .Some(bgrun.cli.parse_duration_arg(text)?),
+            .None => Option.None,
+        },
+        env,
+        after: effective_after,
+        cwd,
+        pty_cols: options.cols,
+        pty_rows: options.rows,
+        max_rss_mb: options.max_rss,
+        allocate_port: options.allocate_port,
+        health_check,
+        health_interval_secs: options.health_interval,
+        health_threshold: options.health_threshold,
+    }
+
+    if resolved is .Some(cfg) {
+        args.restart = bgrun.cli.or_opt(args.restart, cfg.restart)
+        args.max_retries = bgrun.cli.or_opt(args.max_retries, cfg.max_retries)
+        args.log_max_size = bgrun.cli.or_opt(args.log_max_size, cfg.log_max_size)
+        args.log_keep = bgrun.cli.or_opt(args.log_keep, cfg.log_keep)
+        args.memory_max = bgrun.cli.or_opt(args.memory_max, cfg.memory_max)
+        args.cpu_quota = bgrun.cli.or_opt(args.cpu_quota, cfg.cpu_quota)
+        args.pids_max = bgrun.cli.or_opt(args.pids_max, cfg.pids_max)
+        args.sandbox = args.sandbox || cfg.sandbox
+        args.max_runtime_ms = bgrun.cli.or_opt(args.max_runtime_ms, cfg.max_runtime_ms)
+        args.max_rss_mb = bgrun.cli.or_opt(args.max_rss_mb, cfg.max_rss_mb)
+        args.pty_cols = bgrun.cli.or_opt(args.pty_cols, cfg.pty_cols)
+        args.pty_rows = bgrun.cli.or_opt(args.pty_rows, cfg.pty_rows)
+        args.allocate_port = bgrun.cli.or_opt(args.allocate_port, cfg.allocate_port)
+        args.health_check = bgrun.cli.or_opt(args.health_check, cfg.health_check)
+        args.health_interval_secs = bgrun.cli.or_opt(args.health_interval_secs, cfg.health_interval_secs)
+        args.health_threshold = bgrun.cli.or_opt(args.health_threshold, cfg.health_threshold)
+        args.readiness = bgrun.cli.or_opt(args.readiness, cfg.readiness)
+    }
+
+    let data: std.json.Value = bgrun.cli.rpc_raw(mut client, bgrun.cli.run_command_json(args))?
+    let record: bgrun.proto.JobRecord = std.json.decode<bgrun.proto.JobRecord>(data.encode())?
+    bgrun.cli.print_job(record.clone(), json)?
+    if want_wait {
+        let timeout_ms: u64 = bgrun.cli.parse_duration_arg(wait_timeout)?
+        let id: str = record.id.clone()
+        let wait_result: bgrun.proto.WaitResult = bgrun.cli.rpc_typed(mut client, bgrun.proto.Command.Wait { id: id.clone(), timeout_ms })?
+        bgrun.cli.print_wait_result(id, wait_result, json)?
+    }
+}

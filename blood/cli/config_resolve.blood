@@ -1,0 +1,57 @@
+namespace bgrun.cli
+
+/// Walks from `start` toward the filesystem root looking for `bgrun.toml`,
+/// stopping at the first directory that contains `.git`.
+pub fn find_config(start: str) -> Option<str> needs { std.sys.Fs } {
+    let current: str = start.clone()
+    loop {
+        let candidate: str = std.path.join(current, "bgrun.toml")
+        if bgrun.cli.path_exists(candidate) {
+            return .Some(candidate)
+        }
+        if bgrun.cli.path_exists(std.path.join(current, ".git")) {
+            return Option.None
+        }
+        let parent: str = try {
+            std.path.parent(current)?
+        } catch {
+            std.NotFound { .. } => "",
+        }
+        if parent.is_empty() || parent == current {
+            return Option.None
+        }
+        current = parent
+    }
+}
+
+/// Loads and parses the nearest `bgrun.toml`, if there is one.
+pub fn load_config() -> Option<bgrun.core.BgrunToml> needs { std.sys.Fs, std.sys.Env } {
+    let path: str = match bgrun.cli.find_config(bgrun.cli.cwd()) {
+        .Some(found) => found,
+        .None => return Option.None,
+    }
+    let text: str = try {
+        bgrun.cli.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return Option.None,
+        std.Malformed { .. } => return Option.None,
+    }
+    try {
+        .Some(bgrun.core.parse_config(text)?)
+    } catch {
+        bgrun.core.ConfigError.JobNotFound { .. } | bgrun.core.ConfigError.ParseError { .. } | bgrun.core.ConfigError.InvalidRestartPolicy { .. } => Option.None,
+    }
+}
+
+/// Resolves a job name through bgrun.toml, or `.None` when it is not a job.
+pub fn resolve_from_config(name: str) -> Option<bgrun.proto.RunArgs> needs { std.sys.Fs, std.sys.Env } {
+    let config: bgrun.core.BgrunToml = match bgrun.cli.load_config() {
+        .Some(found) => found,
+        .None => return Option.None,
+    }
+    try {
+        .Some(bgrun.core.resolve_job_args(name, config)?)
+    } catch {
+        bgrun.core.ConfigError.JobNotFound { .. } | bgrun.core.ConfigError.ParseError { .. } | bgrun.core.ConfigError.InvalidRestartPolicy { .. } => Option.None,
+    }
+}

@@ -1,0 +1,70 @@
+namespace bgrun.cli
+
+/// Ensures a daemon is listening on `socket`, spawning the sibling
+/// `bgrun-daemon` binary detached when it is not.
+pub fn ensure_daemon_running(socket: str) -> () needs { std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bgrun.cli.CliError } {
+    if bgrun.cli.can_connect(socket) {
+        return
+    }
+
+    let self_path: str = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => fail bgrun.cli.CliError { message: "failed to get current executable path" },
+    }
+    let exe_dir: str = try {
+        std.path.parent(self_path)?
+    } catch {
+        std.NotFound { .. } => fail bgrun.cli.CliError { message: "failed to get executable directory" },
+    }
+    let daemon_exe: str = std.path.join(exe_dir, "bgrun-daemon")
+
+    let state: str = bgrun.cli.state_dir()
+    let log_path: str = bgrun.core.daemon_log_path(state.clone())
+    bgrun.cli.ensure_dir(state)?
+
+    // Environment overlay: the inherited entries minus any existing
+    // BGRUN_DAEMONIZED, then the daemon marker. std.sys.Env.vars() keeps the
+    // CLI free of the FFI-backed ProcSys service.
+    let entries: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        let (key, value) = pair
+        if key != "BGRUN_DAEMONIZED" {
+            entries.push("${key}=${value}")
+        }
+    }
+    entries.push("BGRUN_DAEMONIZED=1")
+
+    // Spawn the daemon through a detached shell: `setsid` plus redirection
+    // gives it its own session and log, and the shell exits immediately.
+    // (A direct spawn_io + IoChild.detach path would be preferable, but the
+    // linear checker refuses the IoDetachError payload today.)
+    let quoted_exe: str = std.os.shell_quote(daemon_exe.clone())
+    let quoted_log: str = std.os.shell_quote(log_path)
+    let script: str = "setsid ${quoted_exe} >>${quoted_log} 2>&1 </dev/null &"
+    let cmd: std.sys.Command = std.sys.Command {
+        program: "/bin/sh",
+        args: ["-c", script],
+        cwd: "",
+        env: .Some(entries),
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0u64,
+    }
+    let status: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => fail bgrun.cli.CliError {
+            message: "failed to spawn ${daemon_exe}: ${bgrun.cli.io_kind_text(kind)} (${path})",
+        },
+    }
+    let _ = status
+
+    for _ in 0..500u64 {
+        std.sys.Clock.sleep(std.time.millis(10i64))
+        if bgrun.cli.can_connect(socket) {
+            return
+        }
+    }
+    fail bgrun.cli.CliError { message: "daemon failed to start within 5 seconds" }
+}

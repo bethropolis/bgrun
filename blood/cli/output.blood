@@ -1,0 +1,214 @@
+namespace bgrun.cli
+
+/// Writes `text` to stdout.
+pub fn out(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(text)?
+}
+
+/// Writes `text` and a newline to stdout.
+pub fn out_line(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${text}\n")?
+}
+
+/// Pads `text` on the right to `width` bytes.
+pub fn pad_end(text: str, width: u64) -> str {
+    if text.len >= width {
+        return text.clone()
+    }
+    let out: str = text.clone()
+    for _ in 0..(width - text.len) {
+        out.push(" ")
+    }
+    out
+}
+
+/// Pads `text` on the left to `width` bytes.
+pub fn pad_start(text: str, width: u64) -> str {
+    if text.len >= width {
+        return text.clone()
+    }
+    let out: str = ""
+    for _ in 0..(width - text.len) {
+        out.push(" ")
+    }
+    out.push(text)
+    out
+}
+
+/// `-` for an absent string, the value otherwise.
+pub fn show_opt_str(value: Option<str>) -> str {
+    match value {
+        .Some(text) => text.clone(),
+        .None => "-",
+    }
+}
+
+/// `-` for an absent u16, the decimal value otherwise.
+pub fn show_opt_u16(value: Option<u16>) -> str {
+    match value {
+        .Some(n) => "${n}",
+        .None => "-",
+    }
+}
+
+/// `-` for an absent number, the decimal value otherwise.
+pub fn show_opt_u64(value: Option<u64>) -> str {
+    match value {
+        .Some(n) => "${n}",
+        .None => "-",
+    }
+}
+
+/// `-` for an absent u32, the decimal value otherwise.
+pub fn show_opt_u32(value: Option<u32>) -> str {
+    match value {
+        .Some(n) => "${n}",
+        .None => "-",
+    }
+}
+
+/// `-` for an absent i64, the decimal value otherwise.
+pub fn show_opt_i64(value: Option<i64>) -> str {
+    match value {
+        .Some(n) => "${n}",
+        .None => "-",
+    }
+}
+
+/// The first eight characters of a job id, for tables (UTF-8 safe).
+pub fn short_id(id: str) -> str {
+    let out: str = ""
+    let count: u64 = 0
+    for c in std.text.chars(id) {
+        if count >= 8u64 {
+            break
+        }
+        out.push(std.text.from_scalar(c))
+        count = count + 1u64
+    }
+    out
+}
+
+/// Prints one job record as human fields or one compact JSON line.
+pub fn print_job(record: bgrun.proto.JobRecord, json: bool) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        bgrun.cli.out_line(std.json.encode(record))?
+        return
+    }
+    bgrun.cli.out_line("ID:       ${record.id}")?
+    bgrun.cli.out_line("Name:     ${bgrun.cli.show_opt_str(record.name)}")?
+    bgrun.cli.out_line("Command:  ${std.text.join(record.cmd, " ")}")?
+    bgrun.cli.out_line("Pid:      ${bgrun.cli.show_opt_u32(record.pid)}")?
+    bgrun.cli.out_line("State:    ${bgrun.proto.JobState.text(record.state)}")?
+    bgrun.cli.out_line("Started:  ${record.started_at}")?
+    bgrun.cli.out_line("Workspace: ${bgrun.cli.show_opt_str(record.workspace)}")?
+    if record.allocated_port is .Some(port) {
+        bgrun.cli.out_line("Port:      ${port}")?
+    }
+    if record.health_check is .Some(_) {
+        bgrun.cli.out_line("Health:    enabled (interval=${record.health_interval_secs ?? 10u64}s, threshold=${record.health_threshold ?? 3u32})")?
+    }
+}
+
+/// Prints a list of job records as a table or as NDJSON.
+pub fn print_jobs(records: Vec<bgrun.proto.JobRecord>, json: bool) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        for record in records {
+            bgrun.cli.out_line(std.json.encode(record))?
+        }
+        return
+    }
+    if records.is_empty() {
+        bgrun.cli.out_line("No jobs.")?
+        return
+    }
+    bgrun.cli.out_line("  ${bgrun.cli.pad_end("ID", 22)} ${bgrun.cli.pad_end("NAME", 12)} ${bgrun.cli.pad_end("STATE", 8)} ${bgrun.cli.pad_end("PID", 5)} ${bgrun.cli.pad_end("PORT", 8)} COMMAND")?
+    bgrun.cli.out_line("  ${std.text.repeat("-", 85)}")?
+    for record in records {
+        bgrun.cli.out_line("  ${bgrun.cli.pad_end(bgrun.cli.short_id(record.id), 22)} ${bgrun.cli.pad_end(bgrun.cli.show_opt_str(record.name), 12)} ${bgrun.cli.pad_end(bgrun.proto.JobState.text(record.state), 8)} ${bgrun.cli.pad_end(bgrun.cli.show_opt_u32(record.pid), 5)} ${bgrun.cli.pad_end(bgrun.cli.show_opt_u16(record.allocated_port), 8)} ${std.text.join(record.cmd, " ")}")?
+    }
+}
+
+/// Prints one job status as human fields or compact JSON.
+pub fn print_status(status: bgrun.proto.JobStatus, json: bool) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        bgrun.cli.out_line(std.json.encode(status))?
+        return
+    }
+    bgrun.cli.out_line("State:      ${bgrun.proto.JobState.text(status.state)}")?
+    bgrun.cli.out_line("Exit Code:  ${bgrun.cli.show_opt_i64(status.exit_code)}")?
+    bgrun.cli.out_line("Ready At:   ${bgrun.cli.show_opt_str(status.ready_at)}")?
+    bgrun.cli.out_line("Restarts:   ${status.restart_count}")?
+}
+
+/// Reads an integer member of a JSON object, or `fallback`.
+pub fn json_u64(value: std.json.Value, key: str, fallback: u64) -> u64 {
+    match value.get_view(key) {
+        .Some(member) => member.to_owned().as_u64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+/// Reads a string member of a JSON object, or `Option.None`.
+pub fn json_str(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(member) => member.to_owned().as_str(),
+        .None => Option.None,
+    }
+}
+
+/// Reads a bool member of a JSON object, or `fallback`.
+pub fn json_bool(value: std.json.Value, key: str, fallback: bool) -> bool {
+    match value.get_view(key) {
+        .Some(member) => member.to_owned().as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+/// Prints one log line in the CLI's human format: right-aligned line number,
+/// a bar, and the content, colored red for errors and yellow for warnings.
+pub fn print_log_line(line: std.json.Value) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let num: u64 = bgrun.cli.json_u64(line, "line_number", 0)
+    let content: str = bgrun.cli.json_str(line, "content") ?? ""
+    let lower: str = std.text.lower(content)
+    let prefix: str = bgrun.cli.pad_start("${num}", 6)
+    if std.text.contains(lower, "error") {
+        bgrun.cli.out_line("\x1b[31m${prefix} | ${content}\x1b[0m")?
+    } else if std.text.contains(lower, "warn") {
+        bgrun.cli.out_line("\x1b[33m${prefix} | ${content}\x1b[0m")?
+    } else {
+        bgrun.cli.out_line("${prefix} | ${content}")?
+    }
+}
+
+/// Prints every log line in a JSON array member `lines`.
+pub fn print_log_lines(value: std.json.Value) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match value.get_view("lines") {
+        .Some(member) => {
+            let lines: std.json.Value = member.to_owned()
+            match lines {
+                .List { items } => {
+                    for i in 0..std.buf.len(items) {
+                        bgrun.cli.print_log_line(items.get(i))?
+                    }
+                }
+                _ => (),
+            }
+        }
+        .None => (),
+    }
+}
+
+/// Prints resource stats for `id`.
+pub fn print_stats(id: str, stats: bgrun.proto.ResourceStats, json: bool) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        bgrun.cli.out_line(std.json.encode(stats))?
+        return
+    }
+    bgrun.cli.out_line("Job:    ${id}")?
+    let cpu: str = ""
+    std.text.push_f32(mut cpu, stats.cpu_pct, 1)
+    bgrun.cli.out_line("CPU:    ${cpu}%")?
+    bgrun.cli.out_line("Memory: ${stats.rss_mb} MB")?
+    bgrun.cli.out_line("Uptime: ${stats.uptime_secs}s")?
+}

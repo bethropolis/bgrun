@@ -1,0 +1,140 @@
+namespace bgrun.cli
+
+/// Ctrl+P starts the detach chord.
+pub const ATTACH_ESCAPE_P: u8 = 0x10
+
+/// Ctrl+Q completes the detach chord.
+pub const ATTACH_ESCAPE_Q: u8 = 0x11
+
+/// Restores a terminal mode, ignoring failures (used from `defer`).
+pub fn restore_tty_quiet(fd: std.os.Fd, mode: std.sys.TtyMode) needs { std.sys.Tty } {
+    try {
+        std.sys.Tty.restore(fd, mode)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+/// Closes a poller, ignoring failures (used from `defer`).
+pub fn close_poll_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.close(mut poller)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+/// Reads one newline-terminated ack line one byte at a time so replay bytes
+/// queued after it stay in the socket for the attach pump.
+pub fn read_ack_line(mut client: DaemonClient) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        match bgrun.cli.recv_one(client)? {
+            .Some(byte) => {
+                if byte == 10u8 {
+                    return line.into_str()?
+                }
+                line.push_byte(byte)
+            }
+            .None => fail std.Malformed { at: line.len() },
+        }
+    }
+}
+
+/// Pumps stdin to the socket and socket output to stdout until the job
+/// disconnects, stdin ends, or Ctrl+P Ctrl+Q is pressed.
+pub fn attach_pump(mut client: DaemonClient, in_fd: std.os.Fd) needs { std.sys.Stdio, std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    defer { bgrun.cli.close_poll_quiet(mut poller) }
+
+    let in_token: std.sys.Token = std.sys.Token { raw: 0u64 }
+    let sock_token: std.sys.Token = std.sys.Token { raw: 1u64 }
+    std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(in_fd), in_token, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register(mut poller, bgrun.cli.raw_fd(client), sock_token, std.sys.Interest.of(.Readable))?
+
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let ctrl_p: bool = false
+    loop {
+        let count: u64 = std.sys.Poll.wait(mut poller, mut events, Option.None)?
+        let done: bool = false
+        let _ = count
+        for event in events {
+            if event.token.raw == 0u64 {
+                let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+                let got: u64 = std.sys.Stdio.read_in(mut chunk)?
+                if got == 0u64 {
+                    done = true
+                } else {
+                    let forward: std.bytes.Bytes = std.bytes.Bytes.new()
+                    for j in 0..std.bytes.Bytes.len(chunk) {
+                        let byte: u8 = std.bytes.Bytes.byte(chunk, j)
+                        if ctrl_p {
+                            if byte == ATTACH_ESCAPE_Q {
+                                done = true
+                                ctrl_p = false
+                                break
+                            }
+                            forward.push_byte(ATTACH_ESCAPE_P)
+                            forward.push_byte(byte)
+                            ctrl_p = false
+                        } else if byte == ATTACH_ESCAPE_P {
+                            ctrl_p = true
+                        } else {
+                            forward.push_byte(byte)
+                        }
+                    }
+                    if !done && !std.bytes.Bytes.is_empty(forward) {
+                        bgrun.cli.net_send(bgrun.cli.raw_fd(client), std.bytes.Bytes.view_of(forward))?
+                    }
+                }
+            } else {
+                let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+                let got: u64 = bgrun.cli.net_recv_upto(bgrun.cli.raw_fd(client), mut chunk, 8192u64)?
+                if got == 0u64 {
+                    done = true
+                } else {
+                    std.sys.Stdio.write_out(std.bytes.Bytes.view_of(chunk))?
+                }
+            }
+            if done {
+                break
+            }
+        }
+        if done {
+            break
+        }
+    }
+    if ctrl_p {
+        bgrun.cli.net_send(bgrun.cli.raw_fd(client), [ATTACH_ESCAPE_P])?
+    }
+}
+
+/// `bgrun attach <ID>`: request a replaying attach, then put the terminal in
+/// raw mode and pump bytes both ways.
+pub fn attach_cmd(id: str) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { bgrun.cli.CliError, std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    let socket: str = bgrun.cli.socket_path()
+    bgrun.cli.ensure_daemon_running(socket)?
+    let client: DaemonClient = bgrun.cli.connect(socket)?
+    defer { bgrun.cli.shutdown(mut client) }
+
+    let request_id: str = bgrun.cli.new_request_id()?
+    let request: bgrun.proto.Request = bgrun.proto.Request.new(
+        request_id,
+        bgrun.proto.Command.Attach { id: id.clone(), replay: true },
+    )
+    bgrun.cli.send_text(client, bgrun.proto.encode_request(request))?
+
+    let ack: str = bgrun.cli.read_ack_line(mut client)?
+    let response: bgrun.proto.Response<std.json.Value> = bgrun.proto.decode_response(ack)?
+    if !response.ok {
+        let message: str = response.error ?? "attach failed"
+        fail bgrun.cli.CliError { message }
+    }
+
+    bgrun.cli.out_line("Attaching to job '${id}'. Press Ctrl+P followed by Ctrl+Q to detach.")?
+    let in_fd: std.os.Fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move in_fd) }
+    let mode: std.sys.TtyMode = std.sys.Tty.raw_mode(in_fd)?
+    defer { bgrun.cli.restore_tty_quiet(in_fd, mode) }
+    bgrun.cli.attach_pump(mut client, in_fd)?
+}

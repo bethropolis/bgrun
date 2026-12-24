@@ -1,0 +1,204 @@
+namespace bgrun.cli
+
+test "MCP registry has the fifteen expected tools" {
+    let names: Vec<str> = bgrun.cli.tool_names()?
+    assert names.len() == 15u64
+    for expected in ["run", "list", "status", "kill", "stop", "restart", "tail", "diff", "wait", "send", "stats", "run_group", "expect", "screen", "clean"] {
+        assert names.contains(expected)
+    }
+}
+
+test "tool registry entries are well formed" {
+    let result: std.json.Value = bgrun.cli.tools_result()?
+    match result {
+        .Object { keys, values } => {
+            assert keys.len() == 1u64
+            assert keys.get(0) == "tools"
+            match values.get(0) {
+                .List { items } => {
+                    assert std.buf.len(items) == 15u64
+                    let seen: std.Set<str> = std.Set.new()
+                    for i in 0..std.buf.len(items) {
+                        let tool: std.json.Value = items.get(i)
+                        let name: str = bgrun.cli.member_str(tool.clone(), "name") ?? ""
+                        assert !name.is_empty()
+                        assert seen.insert(name)
+                        match tool.get_view("inputSchema") {
+                            .Some(schema) => assert bgrun.cli.member_str(schema.to_owned(), "type") == .Some("object"),
+                            .None => assert false,
+                        }
+                    }
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+}
+
+test "text ceiling keeps short text and cuts long text" {
+    let short: str = "hello"
+    assert bgrun.cli.apply_text_ceiling("tail", short) == short
+    let exactly: str = std.text.repeat("x", 65536u64)
+    assert bgrun.cli.apply_text_ceiling("tail", exactly) == exactly
+    let long: str = std.text.repeat("x", 70000u64)
+    let cut: str = bgrun.cli.apply_text_ceiling("tail", long)
+    assert std.text.contains(cut, "[truncated: response exceeded 65536 bytes;")
+    assert std.text.contains(cut, "fewer `lines`")
+    assert cut.len > 65536
+}
+
+test "text ceiling cuts on a UTF-8 boundary" {
+    let long: str = std.text.repeat("a", 65535u64)
+    long.push("é")
+    long.push("z")
+    let cut: str = bgrun.cli.apply_text_ceiling("list", long)
+    let bytes: [u8] = cut
+    assert std.bytes.is_valid_utf8(bytes)
+    assert std.text.contains(cut, "verbose: false")
+}
+
+test "line counts are capped" {
+    assert bgrun.cli.cap_lines(10u64) == 10u64
+    assert bgrun.cli.cap_lines(5000u64) == 1000u64
+}
+
+test "checked-in schema constants are valid JSON" {
+    for text in [bgrun.cli.SCHEMA_COMMAND, bgrun.cli.SCHEMA_RUN, bgrun.cli.SCHEMA_KILL, bgrun.cli.SCHEMA_TAIL] {
+        let value: std.json.Value = std.json.Value.parse(text)?
+        assert bgrun.cli.member_str(value, "title") is .Some(_)
+    }
+}
+
+test "static text assets are embedded" {
+    assert std.text.starts_with(bgrun.cli.COMPLETION_BASH, "# bgrun completions for bash shell")
+    assert std.text.starts_with(bgrun.cli.COMPLETION_FISH, "# bgrun completions for fish shell")
+    assert std.text.starts_with(bgrun.cli.COMPLETION_ZSH, "# bgrun completions for zsh shell")
+    assert std.text.contains(bgrun.cli.SKILL_MD, "bgrun")
+    assert std.text.contains(bgrun.cli.MAN_PAGE, ".TH bgrun 1")
+}
+
+test "config resolution produces daemon run args" {
+    let content: str = """
+[jobs.web]
+cmd = "python -m http.server 8000"
+ready-when = "Serving"
+workspace = "demo"
+restart = "on-failure"
+max-retries = 2
+env = { PORT = "8000" }
+"""
+    let config: bgrun.core.BgrunToml = bgrun.core.parse_config(content)?
+    let args: bgrun.proto.RunArgs = bgrun.core.resolve_job_args("web", config)?
+    assert args.cmd.len() == 4u64
+    assert args.name == .Some("web")
+    assert args.workspace == .Some("demo")
+    assert args.readiness is .Some(bgrun.proto.ReadinessStrategy.LogPattern(_))
+    assert args.restart is .Some(bgrun.proto.RestartPolicy.OnFailure { .. })
+    assert args.max_retries == .Some(2u32)
+    assert args.env.get_str("PORT")? == "8000"
+}
+
+test "build_command maps MCP arguments" {
+    let stop_args: std.json.Value = std.json.Value.parse("{\"id\":\"web\"}")?
+    match bgrun.cli.build_command("stop", stop_args)? {
+        .Stop { id, timeout_ms } => {
+            assert id == "web"
+            assert timeout_ms == 10000u64
+        },
+        _ => assert false,
+    }
+    let tail_args: std.json.Value = std.json.Value.parse("{\"id\":\"web\",\"digest\":true}")?
+    match bgrun.cli.build_command("tail", tail_args)? {
+        .Tail(args) => {
+            assert args.lines == 0u64
+            assert args.digest
+        },
+        _ => assert false,
+    }
+    let run_args: std.json.Value = std.json.Value.parse("{\"cmd\":[\"python3\",\"-i\"]}")?
+    match bgrun.cli.build_command("run", run_args)? {
+        .Run(args) => assert args.pty,
+        _ => assert false,
+    }
+    let run_args: std.json.Value = std.json.Value.parse("{\"cmd\":[\"python3\",\"-i\"],\"sandbox\":true}")?
+    match bgrun.cli.build_command("run", run_args)? {
+        .Run(args) => assert args.sandbox && !args.pty,
+        _ => assert false,
+    }
+    let bad: std.json.Value = std.json.Value.parse("{}")?
+    let refused: Option<bool> = try {
+        let _ = bgrun.cli.build_command("status", bad)?
+        Option.Some(true)
+    } catch {
+        bgrun.cli.ToolError { .. } => Option.None,
+    }
+    match refused {
+        .None => (),
+        .Some(_) => assert false,
+    }
+}
+
+test "list trimming drops heavy fields" {
+    let data: std.json.Value = std.json.Value.parse("[{\"id\":\"abc\",\"name\":\"web\",\"state\":\"running\",\"pid\":7,\"cmd\":[\"python\",\"-m\",\"server\",\"--x\"],\"workspace\":null,\"env\":{\"A\":\"B\"},\"cwd\":\"/tmp\"}]")?
+    let trimmed: std.json.Value = bgrun.cli.trim_job_list(data)
+    match trimmed {
+        .List { items } => {
+            assert std.buf.len(items) == 1u64
+            let job: std.json.Value = items.get(0)
+            assert bgrun.cli.member_str(job.clone(), "env") is .None
+            assert bgrun.cli.member_str(job.clone(), "cwd") is .None
+            assert bgrun.cli.member_str(job.clone(), "cmd") == .Some("python -m server …")
+        }
+        _ => assert false,
+    }
+}
+
+test "similar job names prefer containment then prefix" {
+    let jobs: std.json.Value = std.json.Value.parse("[{\"id\":\"aaaa1111\",\"name\":\"web-server\"},{\"id\":\"bbbb2222\",\"name\":\"worker\"}]")?
+    let hits: Vec<str> = bgrun.cli.similar_job_names("web", jobs)
+    assert hits.len() == 1u64
+    assert hits.get(0)? == "web-server"
+}
+
+test "readiness tags round trip at the wire boundary" {
+    let rust: str = bgrun.cli.rust_readiness_tags("{\"readiness\":{\"LogPattern\":\"up\"},\"health_check\":{\"TcpPort\":80}}")
+    assert std.text.contains(rust, "\"log_pattern\":\"up\"")
+    assert std.text.contains(rust, "\"tcp_port\":80")
+    let back: str = bgrun.cli.blood_readiness_tags(rust)
+    assert std.text.contains(back, "\"LogPattern\":\"up\"")
+    assert std.text.contains(back, "\"TcpPort\":80")
+}
+
+test "short ids are UTF-8 safe" {
+    assert bgrun.cli.short_id("abcdefghij") == "abcdefgh"
+    assert bgrun.cli.short_id("ééééééééé") == "éééééééé"
+    assert bgrun.cli.short_id("abc") == "abc"
+}
+
+test "duration and size arguments reuse core parsers" {
+    assert bgrun.cli.parse_duration_arg("500ms")? == 500u64
+    assert bgrun.cli.parse_duration_arg("5s")? == 5000u64
+    assert bgrun.cli.parse_duration_arg("2m")? == 120000u64
+    assert bgrun.cli.parse_duration_arg("30")? == 30000u64
+    assert bgrun.cli.parse_size_arg("1k")? == 1024u64
+    assert bgrun.cli.parse_size_arg("10M")? == 10485760u64
+    let bad_duration: Option<u64> = try {
+        Option.Some(bgrun.cli.parse_duration_arg("nope")?)
+    } catch {
+        bgrun.cli.CliError { .. } => Option.None,
+    }
+    match bad_duration {
+        .None => (),
+        .Some(_) => assert false,
+    }
+    let bad_size: Option<u64> = try {
+        Option.Some(bgrun.cli.parse_size_arg("10x")?)
+    } catch {
+        bgrun.cli.CliError { .. } => Option.None,
+    }
+    match bad_size {
+        .None => (),
+        .Some(_) => assert false,
+    }
+}

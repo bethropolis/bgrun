@@ -1,0 +1,1503 @@
+namespace bgrun.cli
+
+/// JSON Schema (draft-07) for the daemon Command enum.
+pub const SCHEMA_COMMAND: str = r##"{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Command",
+  "description": "All commands the daemon can handle.",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "args",
+        "command"
+      ],
+      "properties": {
+        "args": {
+          "$ref": "#/definitions/RunArgs"
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "Run"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "args",
+        "command"
+      ],
+      "properties": {
+        "args": {
+          "type": "object",
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          }
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "Status"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "args",
+        "command"
+      ],
+      "properties": {
+        "args": {
+          "type": "object",
+          "properties": {
+            "workspace": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "List"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "args",
+        "command"
+      ],
+      "properties": {
+        "args": {
+          "$ref": "#/definitions/KillArgs"
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "Kill"
+          ]
+        }
+      }
+    },
+    {
+      "description": "Graceful stop: SIGTERM (escalating to SIGKILL after `timeout_ms`) if alive; also marks terminal-state jobs Killed so pending policy restarts are suppressed (unlike Kill, never errors on terminal jobs).",
+      "type": "object",
+      "required": [
+        "args",
+        "command"
+      ],
+      "properties": {
+        "args": {
+          "type": "object",
+          "required": [
+            "id",
+            "timeout_ms"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          }
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "Stop"
+          ]
+        }
+      }
+    },
+    {
+      "description": "Stop (if alive) and re-spawn the job from its stored definition, returning the new record. No backoff is applied.",
+      "type": "object",
+      "required": [
+        "args",
+        "command"
+      ],
+      "properties": {
+        "args": {
+          "type": "object",
+          "required": [
+            "id",
+            "timeout_ms"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          }
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "Restart"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "args",
+        "command"
+      ],
+      "properties": {
+        "args": {
+          "$ref": "#/definitions/TailArgs"
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "Tail"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "args",
+        "command"
+      ],
+      "properties": {
+        "args": {
+          "type": "object",
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "filter_regex": {
+              "description": "Regex filter: only return lines matching this pattern.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "lines": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "minimum": 0.0
+            },
+            "stream": {
+              "description": "Filter by stream source: \"stdout\", \"stderr\", \"pty\". None = all.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "strip_ansi": {
+              "default": false,
+              "type": "boolean"
+            }
+          }
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "Diff"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "args",
+        "command"
+      ],
+      "properties": {
+        "args": {
+          "type": "object",
+          "required": [
+            "id",
+            "timeout_ms"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          }
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "Wait"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "args",
+        "command"
+      ],
+      "properties": {
+        "args": {
+          "type": "object",
+          "required": [
+            "data",
+            "id"
+          ],
+          "properties": {
+            "data": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            }
+          }
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "Send"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "args",
+        "command"
+      ],
+      "properties": {
+        "args": {
+          "type": "object",
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          }
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "Stats"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "args",
+        "command"
+      ],
+      "properties": {
+        "args": {
+          "type": "object",
+          "required": [
+            "jobs"
+          ],
+          "properties": {
+            "jobs": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/RunArgs"
+              }
+            }
+          }
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "RunGroup"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "args",
+        "command"
+      ],
+      "properties": {
+        "args": {
+          "type": "object",
+          "required": [
+            "id",
+            "is_regex",
+            "pattern",
+            "timeout_ms"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "is_regex": {
+              "type": "boolean"
+            },
+            "pattern": {
+              "type": "string"
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          }
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "Expect"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "args",
+        "command"
+      ],
+      "properties": {
+        "args": {
+          "type": "object",
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "replay": {
+              "description": "When true, send buffered raw PTY bytes right after the attach ack so a newly attached terminal renders the existing screen immediately.",
+              "default": false,
+              "type": "boolean"
+            }
+          }
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "Attach"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "args",
+        "command"
+      ],
+      "properties": {
+        "args": {
+          "type": "object",
+          "required": [
+            "cols",
+            "id",
+            "rows"
+          ],
+          "properties": {
+            "cols": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0.0
+            },
+            "id": {
+              "type": "string"
+            },
+            "rows": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0.0
+            }
+          }
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "ResizePty"
+          ]
+        }
+      }
+    },
+    {
+      "description": "Remove all terminal-state (crashed/exited/killed) jobs.",
+      "type": "object",
+      "required": [
+        "args",
+        "command"
+      ],
+      "properties": {
+        "args": {
+          "type": "object",
+          "properties": {
+            "workspace": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "Clean"
+          ]
+        }
+      }
+    },
+    {
+      "description": "Stream log lines in real time (connection-hijacking, like Attach).",
+      "type": "object",
+      "required": [
+        "args",
+        "command"
+      ],
+      "properties": {
+        "args": {
+          "type": "object",
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "cursor": {
+              "description": "Byte offset into the log file to replay from. `None` streams only live lines (use `Tail` for history) so follow mode never duplicates.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "filter_regex": {
+              "description": "Regex filter for line content.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "level": {
+              "description": "Substring level filter (e.g. \"error\", \"warn\").",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "StreamLogs"
+          ]
+        }
+      }
+    },
+    {
+      "description": "Read the last N lines from the in-memory screen buffer (non-blocking).",
+      "type": "object",
+      "required": [
+        "args",
+        "command"
+      ],
+      "properties": {
+        "args": {
+          "type": "object",
+          "required": [
+            "id",
+            "lines"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "lines": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0.0
+            },
+            "strip_ansi": {
+              "default": false,
+              "type": "boolean"
+            }
+          }
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "Screen"
+          ]
+        }
+      }
+    },
+    {
+      "description": "Export (filtered) log history — spanning rotated files — to a file.",
+      "type": "object",
+      "required": [
+        "args",
+        "command"
+      ],
+      "properties": {
+        "args": {
+          "type": "object",
+          "required": [
+            "id",
+            "path"
+          ],
+          "properties": {
+            "filter_regex": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "level": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "lines": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "minimum": 0.0
+            },
+            "path": {
+              "type": "string"
+            },
+            "since_ms": {
+              "description": "Only entries newer than now-minus-this-many-ms.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "stream": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "strip_ansi": {
+              "default": false,
+              "type": "boolean"
+            }
+          }
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "Export"
+          ]
+        }
+      }
+    }
+  ],
+  "definitions": {
+    "KillArgs": {
+      "description": "Arguments for the Kill command.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspace": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ReadinessStrategy": {
+      "description": "Strategy for detecting when a job is ready to serve traffic.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "log_pattern"
+          ],
+          "properties": {
+            "log_pattern": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "log_pattern_regex"
+          ],
+          "properties": {
+            "log_pattern_regex": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "http_poll"
+          ],
+          "properties": {
+            "http_poll": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "tcp_port"
+          ],
+          "properties": {
+            "tcp_port": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0.0
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "file_exists"
+          ],
+          "properties": {
+            "file_exists": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "RestartPolicy": {
+      "description": "Policy for restarting a job after it exits.\n\n- `Never`: never restart, even on crash. - `OnCrash`: restart only when the job lands in `Crashed` (non-zero exit or signal death). Clean exits are left alone. - `OnFailure`: like `OnCrash`, plus restart when the job exits cleanly without ever becoming `Ready` (a readiness gate was configured but the job died before satisfying it — treated as a failed start). - `Always`: restart on any terminal state except `Killed` (an explicit user kill is always respected).",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "Never"
+          ]
+        },
+        {
+          "type": "object",
+          "required": [
+            "OnCrash"
+          ],
+          "properties": {
+            "OnCrash": {
+              "type": "object",
+              "required": [
+                "backoff_ms"
+              ],
+              "properties": {
+                "backoff_ms": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0.0
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "OnFailure"
+          ],
+          "properties": {
+            "OnFailure": {
+              "type": "object",
+              "required": [
+                "backoff_ms"
+              ],
+              "properties": {
+                "backoff_ms": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0.0
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "Always"
+          ],
+          "properties": {
+            "Always": {
+              "type": "object",
+              "required": [
+                "backoff_ms"
+              ],
+              "properties": {
+                "backoff_ms": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0.0
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "RunArgs": {
+      "description": "Arguments for the Run command.",
+      "type": "object",
+      "required": [
+        "cmd"
+      ],
+      "properties": {
+        "after": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "allocate_port": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cmd": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cpu_quota": {
+          "description": "cgroup v2 CPU quota as percent of one CPU (Linux only).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "health_check": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ReadinessStrategy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "health_interval_secs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "health_threshold": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "log_keep": {
+          "description": "Number of rotated log files to retain (default 1).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "log_max_size": {
+          "description": "Rotate the log once it exceeds this many bytes (default 50MB).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "max_retries": {
+          "description": "Max consecutive restart attempts before giving up (docker-style `on-failure[:max-retries]`). None = retry forever.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "max_rss_mb": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "max_runtime_ms": {
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "memory_max": {
+          "description": "cgroup v2 `memory.max` in bytes (Linux only).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pids_max": {
+          "description": "cgroup v2 `pids.max` (Linux only).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "pty": {
+          "default": false,
+          "type": "boolean"
+        },
+        "pty_cols": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "pty_rows": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "readiness": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ReadinessStrategy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "restart": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RestartPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sandbox": {
+          "description": "Isolate the job in new network+IPC namespaces (Linux only; rootless jobs additionally get a user namespace with a self UID/GID map).",
+          "default": false,
+          "type": "boolean"
+        },
+        "workspace": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "TailArgs": {
+      "description": "Arguments for the Tail command.",
+      "type": "object",
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "cursor": {
+          "description": "Byte cursor for follow mode (return lines after this offset).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "digest": {
+          "default": false,
+          "type": "boolean"
+        },
+        "filter_regex": {
+          "description": "Regex filter: only return lines matching this pattern.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "follow": {
+          "description": "If true, response includes a cursor for follow-up polling.",
+          "default": false,
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "level": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lines": {
+          "default": 50,
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "stream": {
+          "description": "Filter by stream source: \"stdout\", \"stderr\", \"pty\". None = all.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "strip_ansi": {
+          "default": false,
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}
+"##
+
+/// JSON Schema (draft-07) for RunArgs.
+pub const SCHEMA_RUN: str = r##"{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RunArgs",
+  "description": "Arguments for the Run command.",
+  "type": "object",
+  "required": [
+    "cmd"
+  ],
+  "properties": {
+    "after": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "allocate_port": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "cmd": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "cpu_quota": {
+      "description": "cgroup v2 CPU quota as percent of one CPU (Linux only).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "cwd": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "env": {
+      "default": {},
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "health_check": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ReadinessStrategy"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "health_interval_secs": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "health_threshold": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "log_keep": {
+      "description": "Number of rotated log files to retain (default 1).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "log_max_size": {
+      "description": "Rotate the log once it exceeds this many bytes (default 50MB).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "max_retries": {
+      "description": "Max consecutive restart attempts before giving up (docker-style `on-failure[:max-retries]`). None = retry forever.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "max_rss_mb": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "max_runtime_ms": {
+      "default": null,
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "memory_max": {
+      "description": "cgroup v2 `memory.max` in bytes (Linux only).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "name": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "pids_max": {
+      "description": "cgroup v2 `pids.max` (Linux only).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "pty": {
+      "default": false,
+      "type": "boolean"
+    },
+    "pty_cols": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint16",
+      "minimum": 0.0
+    },
+    "pty_rows": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint16",
+      "minimum": 0.0
+    },
+    "readiness": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ReadinessStrategy"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "restart": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RestartPolicy"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "sandbox": {
+      "description": "Isolate the job in new network+IPC namespaces (Linux only; rootless jobs additionally get a user namespace with a self UID/GID map).",
+      "default": false,
+      "type": "boolean"
+    },
+    "workspace": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "definitions": {
+    "ReadinessStrategy": {
+      "description": "Strategy for detecting when a job is ready to serve traffic.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "log_pattern"
+          ],
+          "properties": {
+            "log_pattern": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "log_pattern_regex"
+          ],
+          "properties": {
+            "log_pattern_regex": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "http_poll"
+          ],
+          "properties": {
+            "http_poll": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "tcp_port"
+          ],
+          "properties": {
+            "tcp_port": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0.0
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "file_exists"
+          ],
+          "properties": {
+            "file_exists": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "RestartPolicy": {
+      "description": "Policy for restarting a job after it exits.\n\n- `Never`: never restart, even on crash. - `OnCrash`: restart only when the job lands in `Crashed` (non-zero exit or signal death). Clean exits are left alone. - `OnFailure`: like `OnCrash`, plus restart when the job exits cleanly without ever becoming `Ready` (a readiness gate was configured but the job died before satisfying it — treated as a failed start). - `Always`: restart on any terminal state except `Killed` (an explicit user kill is always respected).",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "Never"
+          ]
+        },
+        {
+          "type": "object",
+          "required": [
+            "OnCrash"
+          ],
+          "properties": {
+            "OnCrash": {
+              "type": "object",
+              "required": [
+                "backoff_ms"
+              ],
+              "properties": {
+                "backoff_ms": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0.0
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "OnFailure"
+          ],
+          "properties": {
+            "OnFailure": {
+              "type": "object",
+              "required": [
+                "backoff_ms"
+              ],
+              "properties": {
+                "backoff_ms": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0.0
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "Always"
+          ],
+          "properties": {
+            "Always": {
+              "type": "object",
+              "required": [
+                "backoff_ms"
+              ],
+              "properties": {
+                "backoff_ms": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0.0
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}
+"##
+
+/// JSON Schema (draft-07) for KillArgs.
+pub const SCHEMA_KILL: str = r#"{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "KillArgs",
+  "description": "Arguments for the Kill command.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "workspace": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  }
+}
+"#
+
+/// JSON Schema (draft-07) for TailArgs.
+pub const SCHEMA_TAIL: str = r#"{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "TailArgs",
+  "description": "Arguments for the Tail command.",
+  "type": "object",
+  "required": [
+    "id"
+  ],
+  "properties": {
+    "cursor": {
+      "description": "Byte cursor for follow mode (return lines after this offset).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "digest": {
+      "default": false,
+      "type": "boolean"
+    },
+    "filter_regex": {
+      "description": "Regex filter: only return lines matching this pattern.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "follow": {
+      "description": "If true, response includes a cursor for follow-up polling.",
+      "default": false,
+      "type": "boolean"
+    },
+    "id": {
+      "type": "string"
+    },
+    "level": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "lines": {
+      "default": 50,
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0.0
+    },
+    "stream": {
+      "description": "Filter by stream source: \"stdout\", \"stderr\", \"pty\". None = all.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "strip_ansi": {
+      "default": false,
+      "type": "boolean"
+    }
+  }
+}
+"#
+

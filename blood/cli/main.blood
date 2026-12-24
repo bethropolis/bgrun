@@ -1,5 +1,491 @@
 namespace bgrun.cli
 
+/// The bgrun command line: global options plus one of 22 subcommands.
+@derive(cli.Command)
+@cli.Command(
+    name: "bgrun",
+    about: "Background process runner for AI agent workflows",
+    version: "bgrun 0.8.0",
+)
+pub struct Cli {
+    globals: Globals,
+    command: Commands,
+}
+
+/// Options accepted by the root and repeated on every subcommand, mirroring
+/// clap's `global = true` flags.
+@derive(cli.Command, Copy)
+pub struct Globals {
+    /// Output in JSON format (default: human-readable)
+    @cli.Command(long: "json", help: "Output in JSON format (default: human-readable)")
+    json: bool,
+
+    /// Launch interactive TUI menu
+    @cli.Command(short: "i", long: "interactive", help: "Launch interactive TUI menu")
+    interactive: bool,
+}
+
+/// Options for `bgrun run` (also the payload of the MCP `run` tool).
+@derive(cli.Command)
+pub struct RunOptions {
+    /// Command to run (trailing arguments)
+    @cli.Command(positional: true, trailing_var_arg: true)
+    cmd: Vec<str>,
+    /// Optional name for the job
+    @cli.Command(short: "n", long: "name")
+    name: Option<str>,
+    /// Optional workspace tag
+    @cli.Command(short: "w", long: "workspace")
+    workspace: Option<str>,
+    /// Readiness: match a log pattern (substring)
+    @cli.Command(short: "r", long: "ready-when")
+    ready_when: Option<str>,
+    /// Readiness: match a log pattern (regex)
+    @cli.Command(long: "ready-when-regex")
+    ready_when_regex: Option<str>,
+    /// Readiness: poll a TCP port
+    @cli.Command(long: "ready-when-port")
+    ready_when_port: Option<u16>,
+    /// Readiness: poll an HTTP URL (2xx = ready)
+    @cli.Command(long: "ready-when-url")
+    ready_when_url: Option<str>,
+    /// Readiness: wait for a file to exist
+    @cli.Command(long: "ready-when-file")
+    ready_when_file: Option<str>,
+    /// Start after a named job is ready
+    @cli.Command(long: "after")
+    after: Option<str>,
+    /// Allocate a pseudo-terminal (default; kept for compatibility)
+    @cli.Command(long: "pty")
+    pty: bool,
+    /// Run with piped stdout/stderr instead of a PTY
+    @cli.Command(long: "piped", alias: "no-pty", conflicts: "pty")
+    piped: bool,
+    /// Restart policy: "never", "on-crash", "on-failure", "always"
+    @cli.Command(long: "restart")
+    restart: Option<str>,
+    /// Backoff duration for restart (e.g. "2s", "5m")
+    @cli.Command(long: "backoff")
+    backoff: Option<str>,
+    /// Max consecutive restart attempts before giving up
+    @cli.Command(long: "max-retries")
+    max_retries: Option<u32>,
+    /// Rotate the log once it exceeds this size (e.g. "50M", "1G")
+    @cli.Command(long: "log-max-size")
+    log_max_size: Option<str>,
+    /// Number of rotated log files to retain (default 1)
+    @cli.Command(long: "log-keep")
+    log_keep: Option<u32>,
+    /// Hard memory cap via cgroups v2 (e.g. "512M", Linux only)
+    @cli.Command(long: "memory-max")
+    memory_max: Option<str>,
+    /// CPU quota as percent of one CPU (Linux only)
+    @cli.Command(long: "cpu-quota")
+    cpu_quota: Option<u32>,
+    /// Max tasks in the job's cgroup (Linux only)
+    @cli.Command(long: "pids-max")
+    pids_max: Option<u32>,
+    /// Isolate the job in new network+IPC namespaces (Linux only)
+    @cli.Command(long: "sandbox")
+    sandbox: bool,
+    /// PTY columns (default 80)
+    @cli.Command(long: "cols")
+    cols: Option<u16>,
+    /// PTY rows (default 24)
+    @cli.Command(long: "rows")
+    rows: Option<u16>,
+    /// Max RSS in MB before the job is killed
+    @cli.Command(long: "max-rss")
+    max_rss: Option<u64>,
+    /// Max runtime before the job is killed (e.g. "30s", "5m")
+    @cli.Command(long: "max-runtime")
+    max_runtime: Option<str>,
+    /// Allocate a free port and set it as the given env var name
+    @cli.Command(long: "allocate-port")
+    allocate_port: Option<str>,
+    /// Health check URL to poll
+    @cli.Command(long: "health-check-url")
+    health_check_url: Option<str>,
+    /// Health check TCP port to probe
+    @cli.Command(long: "health-check-port")
+    health_check_port: Option<u16>,
+    /// Health check polling interval in seconds (default 10)
+    @cli.Command(long: "health-interval")
+    health_interval: Option<u64>,
+    /// Consecutive health check failures before killing (default 3)
+    @cli.Command(long: "health-threshold")
+    health_threshold: Option<u32>,
+    /// Environment variables (KEY=VAL, repeatable)
+    @cli.Command(short: "e", long: "env")
+    env: Vec<str>,
+    /// Working directory for the job (default: current directory)
+    @cli.Command(short: "C", long: "cwd")
+    cwd: Option<str>,
+    /// Kill any existing alive job with the same --name before starting
+    @cli.Command(long: "replace")
+    replace: bool,
+    /// Block until the job is Ready (or timeout) after starting
+    @cli.Command(long: "wait")
+    wait: bool,
+    /// Timeout for --wait (e.g. "30s", "2m", default "60s")
+    @cli.Command(long: "wait-timeout", default: "60s")
+    wait_timeout: str,
+}
+
+/// Every bgrun subcommand.
+@derive(cli.Command)
+pub enum Commands {
+    /// Print help (the default when no subcommand is given)
+    @cli.Command(root: true)
+    Default,
+
+    /// Run a command in the background
+    Run {
+        globals: Globals,
+        options: RunOptions,
+    },
+
+    /// Launch the full-screen interactive TUI
+    Tui {
+        globals: Globals,
+    },
+
+    /// List running jobs
+    List {
+        globals: Globals,
+        /// Filter by workspace
+        @cli.Command(long: "workspace")
+        workspace: Option<str>,
+    },
+
+    /// Get status of a job
+    Status {
+        globals: Globals,
+        /// Job ID or name
+        @cli.Command(positional: true)
+        id: Option<str>,
+        /// Alternative to positional ID
+        @cli.Command(short: "n", long: "name")
+        name: Option<str>,
+    },
+
+    /// Kill a job
+    Kill {
+        globals: Globals,
+        /// Job ID or name
+        @cli.Command(positional: true)
+        id: Option<str>,
+        /// Alternative to positional ID
+        @cli.Command(short: "n", long: "name")
+        name: Option<str>,
+        /// Kill all jobs in a workspace
+        @cli.Command(long: "workspace")
+        workspace: Option<str>,
+        /// Skip the confirmation prompt
+        @cli.Command(short: "f", long: "force")
+        force: bool,
+    },
+
+    /// Gracefully stop a job (SIGTERM, escalating to SIGKILL)
+    Stop {
+        globals: Globals,
+        /// Job ID or name
+        @cli.Command(positional: true)
+        id: str,
+        /// Grace period before SIGKILL escalation (e.g. "5s", default "10s")
+        @cli.Command(long: "timeout", default: "10s")
+        timeout: str,
+    },
+
+    /// Stop (if alive) and re-spawn a job from its stored definition
+    Restart {
+        globals: Globals,
+        /// Job ID or name
+        @cli.Command(positional: true)
+        id: str,
+        /// Grace period for stopping the old process (e.g. "5s", default "10s")
+        @cli.Command(long: "timeout", default: "10s")
+        timeout: str,
+    },
+
+    /// Wait for a job to become ready
+    Wait {
+        globals: Globals,
+        /// Job ID
+        @cli.Command(positional: true)
+        id: str,
+        /// Timeout (e.g. "5s", "30s", "2m", default "60s")
+        @cli.Command(long: "timeout", default: "60s")
+        timeout: str,
+    },
+
+    /// Show the last N lines of a job's log
+    Tail {
+        globals: Globals,
+        /// Job ID or name
+        @cli.Command(positional: true)
+        id: Option<str>,
+        /// Alternative to positional ID
+        @cli.Command(short: "n", long: "name")
+        name: Option<str>,
+        /// Number of lines to show
+        @cli.Command(long: "lines", default: "20")
+        lines: u64,
+        /// Show digest summary instead of raw lines
+        @cli.Command(long: "digest")
+        digest: bool,
+        /// Filter by level (e.g. "error", "warn")
+        @cli.Command(long: "level")
+        level: Option<str>,
+        /// Filter by stream source (stdout, stderr, pty)
+        @cli.Command(long: "stream")
+        stream: Option<str>,
+        /// Strip ANSI escape codes from output
+        @cli.Command(long: "strip-ansi")
+        strip_ansi: bool,
+        /// Follow new log lines in real time
+        @cli.Command(long: "follow")
+        follow: bool,
+        /// Filter log lines by regex pattern
+        @cli.Command(long: "filter-regex")
+        filter_regex: Option<str>,
+    },
+
+    /// Show log lines since the last diff call
+    Diff {
+        globals: Globals,
+        /// Job ID or name
+        @cli.Command(positional: true)
+        id: Option<str>,
+        /// Alternative to positional ID
+        @cli.Command(short: "n", long: "name")
+        name: Option<str>,
+        /// Number of lines to show (unlimited if not set)
+        @cli.Command(long: "lines")
+        lines: Option<u64>,
+        /// Filter by stream source (stdout, stderr, pty)
+        @cli.Command(long: "stream")
+        stream: Option<str>,
+        /// Strip ANSI escape codes from output
+        @cli.Command(long: "strip-ansi")
+        strip_ansi: bool,
+        /// Filter log lines by regex pattern
+        @cli.Command(long: "filter-regex")
+        filter_regex: Option<str>,
+    },
+
+    /// Export a job's log history (including rotated files) to a file
+    Export {
+        globals: Globals,
+        /// Job ID or name
+        @cli.Command(positional: true)
+        id: Option<str>,
+        /// Alternative to positional ID
+        @cli.Command(short: "n", long: "name")
+        name: Option<str>,
+        /// Destination file (default: ./bgrun-<id>.log)
+        @cli.Command(long: "file")
+        file: Option<str>,
+        /// Export only the last N matching lines (default: all)
+        @cli.Command(long: "lines")
+        lines: Option<u64>,
+        /// Filter by level (e.g. "error", "warn")
+        @cli.Command(long: "level")
+        level: Option<str>,
+        /// Filter by stream source (stdout, stderr, pty)
+        @cli.Command(long: "stream")
+        stream: Option<str>,
+        /// Strip ANSI escape codes from output
+        @cli.Command(long: "strip-ansi")
+        strip_ansi: bool,
+        /// Filter log lines by regex pattern
+        @cli.Command(long: "filter-regex")
+        filter_regex: Option<str>,
+        /// Only entries from the recent past (e.g. "30m", "2h")
+        @cli.Command(long: "since")
+        since: Option<str>,
+    },
+
+    /// Run multiple named jobs in parallel
+    RunGroup {
+        globals: Globals,
+        /// Job names to run
+        @cli.Command(positional: true)
+        names: Vec<str>,
+    },
+
+    /// Send data to a job's stdin
+    Send {
+        globals: Globals,
+        /// Job ID or name
+        @cli.Command(positional: true)
+        id: str,
+        /// Data to send
+        @cli.Command(positional: true)
+        data: Option<str>,
+        /// Append a newline to the data (deprecated: use --enter instead)
+        @cli.Command(long: "newline")
+        newline: bool,
+        /// Send an Enter (newline), optionally with data
+        @cli.Command(long: "enter")
+        enter: bool,
+    },
+
+    /// Show resource stats for a running job
+    Stats {
+        globals: Globals,
+        /// Job ID
+        @cli.Command(positional: true)
+        id: str,
+    },
+
+    /// Wait for a pattern in a job's log output
+    Expect {
+        globals: Globals,
+        /// Job ID
+        @cli.Command(positional: true)
+        id: str,
+        /// Pattern to wait for
+        @cli.Command(positional: true)
+        pattern: str,
+        /// Treat pattern as a regex
+        @cli.Command(long: "regex")
+        regex: bool,
+        /// Timeout (e.g. "5s", "30s", "2m", default "60s")
+        @cli.Command(long: "timeout", default: "60s")
+        timeout: str,
+    },
+
+    /// Attach to a PTY job's interactive terminal
+    Attach {
+        globals: Globals,
+        /// Job ID
+        @cli.Command(positional: true)
+        id: str,
+    },
+
+    /// Print JSON Schema for a command's arguments
+    Schema {
+        globals: Globals,
+        /// Command name (run, kill, tail, or leave blank for the unified enum)
+        @cli.Command(positional: true)
+        command: Option<str>,
+    },
+
+    /// Hidden completion utility used by shell extensions
+    Completions {
+        globals: Globals,
+        /// Print active short IDs with state descriptions
+        @cli.Command(long: "active-ids")
+        active_ids: bool,
+        /// Print unique active workspaces
+        @cli.Command(long: "workspaces")
+        workspaces: bool,
+        /// Generate completion script for a shell (fish, bash, zsh)
+        @cli.Command(long: "shell")
+        shell: Option<str>,
+        /// Generate and print the CLI man page (troff format)
+        @cli.Command(long: "man")
+        man: bool,
+    },
+
+    /// Show the last N lines from a job's in-memory screen buffer
+    Screen {
+        globals: Globals,
+        /// Job ID or name
+        @cli.Command(positional: true)
+        id: str,
+        /// Number of lines to show
+        @cli.Command(long: "lines", default: "20")
+        lines: u64,
+        /// Strip ANSI escape codes from output
+        @cli.Command(long: "strip-ansi")
+        strip_ansi: bool,
+    },
+
+    /// Remove all terminated (crashed/exited/killed) jobs
+    Clean {
+        globals: Globals,
+        /// Only clean jobs in this workspace
+        @cli.Command(long: "workspace")
+        workspace: Option<str>,
+        /// Skip confirmation prompt
+        @cli.Command(short: "f", long: "force")
+        force: bool,
+    },
+
+    /// Manage embedded skills
+    Skill {
+        globals: Globals,
+        command: SkillCommands,
+    },
+
+    /// Run a stateless stdio MCP server (JSON-RPC 2.0 over stdin/stdout)
+    Mcp {
+        globals: Globals,
+    },
+
+    /// Print help for bgrun or one of its commands
+    Help {
+        globals: Globals,
+        /// Command name to describe (omit for the top-level help)
+        @cli.Command(positional: true)
+        topic: Option<str>,
+    },
+}
+
+/// `bgrun skill` subcommands.
+@derive(cli.Command)
+pub enum SkillCommands {
+    /// Install the embedded skill (use a preset name or a directory path)
+    Install {
+        /// Preset name (opencode, claude, codex, all) or directory path
+        @cli.Command(positional: true)
+        target: str,
+        /// Install to project-local directory instead of global
+        @cli.Command(short: "p", long: "project")
+        project: bool,
+    },
+}
+
+/// The program entry.
 pub fn main() -> u8 {
-    0
+    provide { std.sys.Host } {
+        bgrun.cli.entry()
+    }
+}
+
+/// Parses argv and dispatches, reporting failures as `error: ...` on stderr.
+pub fn entry() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Poll } {
+    try {
+        let args: bgrun.cli.Cli = cli.parse_self<bgrun.cli.Cli>()?
+        bgrun.cli.dispatch(move args)?
+    } catch {
+        cli.Usage { message, usage, code, kind } => cli.report(cli.Usage {
+            message,
+            usage,
+            code,
+            kind,
+        }),
+        bgrun.cli.CliError { message } => {
+            std.sys.Stdio.eprintln("error: ${message}")
+            1
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("error: ${bgrun.cli.io_kind_text(kind)}: ${path}")
+            1
+        },
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("error: invalid JSON from the daemon")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: malformed text")
+            1
+        },
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("error: operating system call failed")
+            1
+        },
+    }
 }
