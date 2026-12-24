@@ -1,0 +1,112 @@
+namespace bgrun.daemon
+
+// --- state accessors -------------------------------------------------------
+
+/// The daemon state directory.
+pub fn state_dir_of(shared: std.sync.Shared<std.sync.Mutex<DaemonState>>) -> str {
+    shared.with_mutex { mut st: DaemonState => st.state_dir.clone() }
+}
+
+/// Resolves and loads one job.
+pub fn job_by_query(shared: std.sync.Shared<std.sync.Mutex<DaemonState>>, query: str) -> Option<bgrun.core.Job> {
+    shared.with_mutex { mut st: DaemonState => {
+        match st.store.resolve_id(query) {
+            .Some(id) => st.store.get(id),
+            .None => .None,
+        }
+    } }
+}
+
+/// A snapshot of one job's process identity.
+pub struct JobSnapshot {
+    pub id: str,
+    pub pid: Option<u32>,
+    pub alive: bool,
+}
+
+/// Resolves a query to a job's id, pid, and liveness.
+pub fn snapshot_job(shared: std.sync.Shared<std.sync.Mutex<DaemonState>>, query: str) -> Option<JobSnapshot> {
+    shared.with_mutex { mut st: DaemonState => {
+        match st.store.resolve_id(query) {
+            .Some(id) => match st.store.get(id) {
+                .Some(job) => .Some(JobSnapshot { id, pid: job.pid, alive: job.is_alive() }),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } }
+}
+
+// --- spawn round trips -----------------------------------------------------
+
+/// Sends a spawn request to the supervisor and waits for its reply.
+pub fn request_spawn(
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    move args: bgrun.proto.RunArgs,
+) -> SpawnReply needs { std.os.EpollSys } {
+    let reply_ch: std.sync.Channel<SpawnReply> = std.sync.Channel.unbounded<SpawnReply>()
+    let reply_sink: std.sync.Sink<SpawnReply> = std.sync.Channel.sink(reply_ch)
+    send_message(shared, DaemonMsg.Spawn { args, reply: reply_sink })
+    await_spawn_reply(shared, move reply_ch)
+}
+
+/// Sends a restart request to the supervisor and waits for its reply.
+pub fn request_restart(
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    id: str,
+    force: bool,
+) -> SpawnReply needs { std.os.EpollSys } {
+    let reply_ch: std.sync.Channel<SpawnReply> = std.sync.Channel.unbounded<SpawnReply>()
+    let reply_sink: std.sync.Sink<SpawnReply> = std.sync.Channel.sink(reply_ch)
+    send_message(shared, DaemonMsg.Restart { id: id.clone(), force, reply: reply_sink })
+    await_spawn_reply(shared, move reply_ch)
+}
+
+/// Queues one message for the supervisor and wakes the event loop.
+pub fn send_message(shared: std.sync.Shared<std.sync.Mutex<DaemonState>>, move msg: DaemonMsg) needs { std.os.EpollSys } {
+    shared.with_mutex { mut st: DaemonState => {
+        st.cmd_msgs.push_linear(move msg)
+        wake_supervisor(mut st)
+    } }
+}
+
+/// Waits up to ~130s for a spawn reply, bailing out on daemon shutdown.
+fn await_spawn_reply(
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    move reply_ch: std.sync.Channel<SpawnReply>,
+) -> SpawnReply {
+    let answer: Option<SpawnReply> = .None
+    loop {
+        let outcome: std.Result<SpawnReply, std.sync.RecvTimeoutError> = std.sync.Channel.recv_timeout(reply_ch, 100_000_000)
+        let closed: bool = std.sync.Channel.is_closed(reply_ch)
+        let .Ok(reply) = move outcome else {
+            if closed || daemon_stopping(shared) {
+                break
+            }
+            continue
+        }
+        answer = Option<SpawnReply>.Some(reply)
+        break
+    }
+    std.sync.Channel.close(reply_ch)
+    std.sync.Channel.release(move reply_ch)
+    match answer {
+        .Some(reply) => reply,
+        .None => SpawnReply.Failed { message: "daemon did not answer" },
+    }
+}
+
+/// Whether a job id is still alive.
+pub fn job_alive_query(shared: std.sync.Shared<std.sync.Mutex<DaemonState>>, id: str) -> bool {
+    shared.with_mutex { mut st: DaemonState => {
+        match st.store.get(id) {
+            .Some(job) => job.is_alive(),
+            .None => false,
+        }
+    } }
+}
+
+/// Whether a job record still exists.
+pub fn job_exists(shared: std.sync.Shared<std.sync.Mutex<DaemonState>>, id: str) -> bool {
+    shared.with_mutex { mut st: DaemonState => st.store.contains(id) }
+}

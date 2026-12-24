@@ -1,0 +1,230 @@
+namespace bgrun.daemon
+
+/// Drains any buffered bytes left in `raw` without blocking.
+fn drain_remaining_raw(
+    raw: i32,
+    mut sup: Supervisor,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    id: str,
+    label: str,
+    mut scratch: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if raw < 0i32 {
+        return
+    }
+    loop {
+        scratch.clear()
+        let (n, err) = read_fd_chunk(raw, mut scratch)
+        if err != 0i32 {
+            if err == std.os.EINTR {
+                continue
+            }
+            return
+        }
+        if n == 0u64 {
+            return
+        }
+        process_chunk(mut sup, shared, id, label, scratch.view_of(), false)
+    }
+}
+
+/// Closes a finished piped child, drains its remaining output, and records its exit.
+fn finalize_piped(
+    mut sup: Supervisor,
+    mut slot: std.sync.IoSlot,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    index: u64,
+    move status: std.sys.Exit,
+    mut scratch: std.bytes.Bytes,
+) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.ProcSys,
+    std.sys.Poll, std.os.Libc, pty.PtySys,
+} {
+    let child: PipedChild = try {
+        sup.pipes.remove(index)?
+    } catch {
+        std.NotFound {} => return,
+    }
+    let id: str = child.id.clone()
+    drain_remaining_raw(child.stdout_fd, mut sup, shared, id, "stdout", mut scratch)
+    drain_remaining_raw(child.stderr_fd, mut sup, shared, id, "stderr", mut scratch)
+    unregister_source(mut slot, child.out_src)
+    unregister_source(mut slot, child.err_src)
+    unregister_source(mut slot, child.in_src)
+    if child.stdin_fd >= 0i32 { std.sys.close_raw(child.stdin_fd) }
+    if child.stdout_fd >= 0i32 { std.sys.close_raw(child.stdout_fd) }
+    if child.stderr_fd >= 0i32 { std.sys.close_raw(child.stderr_fd) }
+    flush_partials(mut sup, shared, id, "stdout", "stderr")
+    let code: i64 = match status {
+        .Code { code } => code.to_i64(),
+        .Signal { number: _ } => -1,
+        .Unknown => -1,
+    }
+    after_job_exit(mut sup, shared, id, code)
+}
+
+/// Closes a finished PTY child and records its exit.
+fn finalize_pty(
+    mut sup: Supervisor,
+    mut slot: std.sync.IoSlot,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    index: u64,
+    move status: pty.ExitStatus,
+    mut scratch: std.bytes.Bytes,
+) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.sys.Poll,
+    std.os.Libc, pty.PtySys,
+} {
+    let pair: (str, pty.Pty) = try {
+        sup.ptys.remove(index)?
+    } catch {
+        std.NotFound {} => return,
+    }
+    let id: str = pair.0
+    let term: pty.Pty = pair.1
+    match meta_index(sup.metas, id) {
+        .Some(mi) => {
+            let src: std.sync.WaitSource = sup.metas[mi].pty_src
+            if src.is_valid() {
+                unregister_source(mut slot, src)
+                sup.metas[mi].pty_src = std.sync.WaitSource.none()
+            }
+        }
+        .None => (),
+    }
+    loop {
+        scratch.clear()
+        let outcome: std.Result<u64, std.sys.IoError> = try {
+            .Ok(term.read_within(mut scratch, std.time.nanos(0u64))?)
+        } catch {
+            err => .Err(err),
+        }
+        match outcome {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                process_chunk(mut sup, shared, id, "pty", scratch.view_of(), true)
+            }
+            .Err(_) => break,
+        }
+    }
+    let closed: pty.ExitStatus = pty.Pty.close(move term)
+    flush_partials(mut sup, shared, id, "pty", "pty")
+    let code: i64 = match closed {
+        .Exited(value) => value.to_i64(),
+        .Signaled(sig) => 128 + sig.to_i64(),
+        .Unknown => match status {
+            .Exited(value) => value.to_i64(),
+            .Signaled(sig) => 128 + sig.to_i64(),
+            .Unknown => -1,
+        },
+    }
+    after_job_exit(mut sup, shared, id, code)
+}
+
+/// Writes any unflushed trailing bytes as final log lines (a prompt without a
+/// newline would otherwise never reach the log).
+fn flush_partials(
+    mut sup: Supervisor,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    id: str,
+    out_label: str,
+    err_label: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let mi: u64 = meta_index(sup.metas, id) ?? return
+    if sup.metas[mi].out_partial.len() > 0 {
+        let line: str = std.text.from_utf8_lossy(sup.metas[mi].out_partial.view_of())
+        sup.metas[mi].out_partial.clear()
+        write_log_line(mut sup, shared, id, out_label, line)
+    }
+    if sup.metas[mi].err_partial.len() > 0 {
+        let line: str = std.text.from_utf8_lossy(sup.metas[mi].err_partial.view_of())
+        sup.metas[mi].err_partial.clear()
+        write_log_line(mut sup, shared, id, err_label, line)
+    }
+}
+
+/// Shared post-exit bookkeeping: readiness grace check, terminal transition,
+/// handle cleanup, persistence and restart scheduling.
+fn after_job_exit(
+    mut sup: Supervisor,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    id: str,
+    exit_code: i64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.ProcSys } {
+    // Post-exit readiness: a clean exit that never became Ready may still have
+    // logged its ready pattern; give the log a short grace to flush.
+    let post: Option<(bgrun.proto.JobState, Option<bgrun.proto.ReadinessStrategy>, str)> =
+        shared.with_mutex { mut st: DaemonState => {
+            match st.store.get(id.clone()) {
+                .Some(job) => .Some((job.state, job.readiness.clone(), bgrun.core.log_path(st.state_dir, id.clone()))),
+                .None => .None,
+            }
+        } }
+    if post is .Some(info) {
+        if info.0 == bgrun.proto.JobState.Running && exit_code == 0 {
+            if info.1 is .Some(strategy) && strategy is .LogPattern(pattern) {
+                if poll_log_for_pattern(info.2, pattern, 3000) {
+                    shared.with_mutex { mut st: DaemonState => {
+                        match st.store.get(id.clone()) {
+                            .Some(job) => {
+                                if job.state == bgrun.proto.JobState.Running {
+                                    let _ = try { job.mark_ready(now_rfc3339())?; true } catch { bgrun.core.JobError.InvalidTransition { from: _, to: _ } => false }
+                                    st.store.replace(job.clone())
+                                    persist_job(st, id)
+                                }
+                            }
+                            .None => (),
+                        }
+                    } }
+                }
+            }
+        }
+    }
+    shared.with_mutex { mut st: DaemonState => {
+        match st.store.get(id.clone()) {
+            .Some(job) => {
+                job.exit_code = .Some(exit_code)
+                if exit_code == 0 {
+                    job.consecutive_failures = 0
+                }
+                if job.state != bgrun.proto.JobState.Killed {
+                    let next: bgrun.proto.JobState = if exit_code == 0 {
+                        bgrun.proto.JobState.Exited
+                    } else {
+                        bgrun.proto.JobState.Crashed
+                    }
+                    let _ = try { job.transition(next)?; true } catch { bgrun.core.JobError.InvalidTransition { from: _, to: _ } => false }
+                }
+                st.store.replace(job.clone())
+                write_status(st.state_dir, job) ?? ()
+                clear_handles(mut st, id)
+                let _ = st.runtime.remove(id)
+                touch(mut st, std.sys.Clock.now())
+            }
+            .None => (),
+        }
+    } }
+    remove_job_group(id)
+    remove_meta(mut sup, id)
+    remove_linear_job(mut sup, id)
+    schedule_restart_for(mut sup, shared, id)
+}
+
+/// Removes the running metadata entry for `id`.
+fn remove_meta(mut sup: Supervisor, id: str) {
+    let mi: u64 = meta_index(sup.metas, id) ?? return
+    let _ = try { sup.metas.remove(mi)?; true } catch { std.NotFound {} => false }
+}
+
+/// Closes the log descriptor for `id`.
+fn remove_linear_job(mut sup: Supervisor, id: str) needs { std.sys.Fs } {
+    let li: u64 = pair_index(sup.logs, id) ?? return
+    let log: (str, std.os.Fd) = try {
+        sup.logs.remove(li)?
+    } catch {
+        std.NotFound {} => return,
+    }
+    std.sys.Fs.close_quiet(move log.1)
+}

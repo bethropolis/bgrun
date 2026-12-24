@@ -1,0 +1,160 @@
+namespace bgrun.daemon
+
+/// Options for `export_logs`.
+pub struct ExportOpts {
+    pub out_path: str,
+    pub lines: Option<u64>,
+    pub level: Option<str>,
+    pub stream: Option<str>,
+    pub strip_ansi: bool,
+    pub filter: Option<regex.Matcher>,
+    pub since_ms: Option<u64>,
+}
+
+/// Refuses export targets that are symlinks or owned by another user.
+pub fn ensure_export_target_allowed(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let existing: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    if existing is .Some(stat) {
+        if stat.kind == std.sys.FileKind.Symlink {
+            return false
+        }
+    }
+    let target: std.sys.CStat = std.os.lstat(path) ?? return true
+    let uid: u32 = std.os.current_euid() ?? 0
+    if std.sys.stat_uid(target) != uid {
+        return false
+    }
+    let dir: str = std.path.parent_in(std.path.PathFlavor.Posix, path) ?? "/"
+    let at: str = dir
+    while at.len() > 1 {
+        let found: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(at)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        if found is .Some(stat) {
+            if stat.kind == std.sys.FileKind.Symlink {
+                return false
+            }
+        }
+        at = std.path.parent_in(std.path.PathFlavor.Posix, at) ?? "/"
+    }
+    true
+}
+
+/// Parses an RFC 3339 timestamp into epoch milliseconds.
+pub fn timestamp_ms(ts: str) -> Option<u64> {
+    try {
+        .Some(std.time.parse_rfc3339(ts)?.ns.to_u64() / 1_000_000)
+    } catch {
+        std.Malformed { at: _ } => .None,
+    }
+}
+
+/// Writes filtered log content (spanning rotations, oldest first) to `opts.out_path`.
+/// Returns the number of lines written, or fails with a message.
+pub fn export_logs(
+    state_dir: str,
+    id: str,
+    keep: u32,
+    opts: ExportOpts,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { ExportError } {
+    if !ensure_export_target_allowed(opts.out_path) {
+        fail ExportError { message: "export path is a symlink or owned by another user; refusing to write" }
+    }
+    let dir: str = bgrun.core.job_dir(state_dir, id)
+    let now_ms: u64 = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+    let cutoff: Option<u64> = match opts.since_ms {
+        .Some(ago) => .Some(if now_ms > ago { now_ms - ago } else { 0 }),
+        .None => .None,
+    }
+    let out: std.os.Fd = try {
+        std.sys.Fs.open(opts.out_path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        err => fail ExportError { message: "failed to open export file: ${err.kind.message()}" },
+    }
+    defer std.sys.Fs.close_quiet(move out)
+    std.sys.Fs.truncate(out, 0) ?? ()
+    let ring: std.VecDeque<str> = std.VecDeque.new()
+    let cap: u64 = std.num.max(opts.lines ?? u64.MAX, 1)
+    let written: u64 = 0
+    let sources: Vec<str> = Vec.new()
+    let n: u32 = std.num.max(keep, 1)
+    while n > 1 {
+        sources.push(std.path.join(dir, "stdout.log.${n}"))
+        n -= 1
+    }
+    sources.push(std.path.join(dir, "stdout.log.1"))
+    sources.push(std.path.join(dir, "stdout.log"))
+    for s in 0..sources.len() {
+        let path: str = sources[s]
+        if file_size(path) == 0 {
+            continue
+        }
+        let _ = bgrun.daemon.for_each_line(path) { _, raw =>
+            let parsed: ParsedLine = parse_log_line(raw)
+            if !stream_matches(parsed.stream, opts.stream.clone()) {
+                return
+            }
+            if !content_matches_filters(parsed.content, opts.level, opts.filter) {
+                return
+            }
+            match cutoff {
+                .Some(limit) => {
+                    match parsed.timestamp {
+                        .Some(ts) => {
+                            match timestamp_ms(ts) {
+                                .Some(ms) => {
+                                    if ms < limit {
+                                        return
+                                    }
+                                }
+                                .None => (),
+                            }
+                        }
+                        .None => (),
+                    }
+                }
+                .None => (),
+            }
+            let text: str = if opts.strip_ansi { strip_ansi_text(parsed.content) } else { parsed.content }
+            if opts.lines is .Some(_) {
+                if ring.len() == cap {
+                    let _ = ring.pop_front()
+                }
+                ring.push_back(text)
+            } else {
+                let line: str = text
+                line.push("\n")
+                write_export(out, line)?
+                written += 1
+            }
+        } ?? false
+    }
+    if opts.lines is .Some(_) {
+        while ring.pop_front() is .Some(text) {
+            text.push("\n")
+            write_export(out, text)?
+            written += 1
+        }
+    }
+    written
+}
+
+/// Failure of an export with a human-readable message.
+pub struct ExportError {
+    pub message: str,
+}
+
+/// Writes one export line, mapping I/O failure to an `ExportError`.
+priv fn write_export(out: std.os.Fd, text: str) needs { std.sys.Fs } fails { ExportError } {
+    try {
+        std.sys.Fs.write_all(out, text)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => fail ExportError { message: "failed to write export: ${kind.message()}" },
+    }
+}

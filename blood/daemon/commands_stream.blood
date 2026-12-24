@@ -1,0 +1,254 @@
+namespace bgrun.daemon
+
+// --- Attach ----------------------------------------------------------------
+
+/// Encodes the hijack acknowledgement for Attach.
+fn attach_ack() -> str {
+    "{\"id\":\"attach\",\"ok\":true,\"data\":{\"attached\":true}}"
+}
+
+/// Serves an Attach: acks, replays buffered PTY bytes, then pipes both ways.
+pub fn handle_attach(
+    mut conn: Conn,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    query: str,
+    replay: bool,
+) needs { std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.os.Libc, pty.PtySys, std.os.EpollSys } {
+    let resolved: Option<str> = shared.with_mutex { mut st: DaemonState => {
+        match st.store.resolve_id(query) {
+            .Some(id) => match st.store.get(id) {
+                .Some(job) => {
+                    if job.is_alive() && job.pty {
+                        .Some(id)
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } }
+    let id: str = match resolved {
+        .Some(value) => value,
+        .None => {
+            let _ = conn_write(conn, "{\"id\":\"attach\",\"ok\":false,\"data\":null,\"error\":\"job not found, not alive, or not a PTY job\"}\n")
+            return
+        }
+    };
+    let ch: std.sync.Channel<std.Vec<u8>> = std.sync.Channel.unbounded<std.Vec<u8>>()
+    let sink: std.sync.Sink<std.Vec<u8>> = std.sync.Channel.sink(ch)
+    let registration: Option<(u64, std.Vec<u8>)> = shared.with_mutex { mut st: DaemonState => register_pty_sub(mut st, id.clone(), move sink, replay) }
+    let (sub_id, snapshot) = match registration {
+        .Some(value) => value,
+        .None => {
+            let _ = conn_write(conn, "{\"id\":\"attach\",\"ok\":false,\"data\":null,\"error\":\"PTY output unavailable\"}")
+            std.sync.Channel.close(ch)
+            std.sync.Channel.release(move ch)
+            return
+        }
+    };
+    if !conn_write_line(conn, attach_ack()) {
+        detach_pty(shared, id, sub_id)
+        std.sync.Channel.close(ch)
+        std.sync.Channel.release(move ch)
+        return
+    }
+    if snapshot.len() > 0 {
+        if !conn_write_bytes(conn, std.bytes.Bytes.from_vec(move snapshot)) {
+            detach_pty(shared, id, sub_id)
+            std.sync.Channel.close(ch)
+            std.sync.Channel.release(move ch)
+            return
+        }
+    }
+    std.sync.Channel.with_receiver(ch) { rx =>
+        let next_liveness: u64 = 0
+        let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+        loop {
+            scratch.clear()
+            let _ = conn_read_into(mut conn, mut scratch, 65536, shared)
+            if scratch.len() > 0 {
+                let data: std.Vec<u8> = Vec.new()
+                data.push_bytes(scratch.view_of())
+                shared.with_mutex { mut st: DaemonState => { let _ = send_job_cmd(mut st, id.clone(), JobCmd.Write { data }) } }
+            }
+            let open: bool = true
+            loop {
+                match rx.try_recv() {
+                    .Ok(chunk) => {
+                        let wrote: bool = conn_write_bytes(conn, std.bytes.Bytes.from_vec(move chunk))
+                        if !wrote {
+                            open = false
+                        }
+                    }
+                    .Err(_) => break,
+                }
+            }
+            if !open || conn.eof {
+                break
+            }
+            let now: u64 = std.sys.Clock.now()
+            if now >= next_liveness {
+                next_liveness = now + 100_000_000
+                if !job_alive_query(shared, id.clone()) || daemon_stopping(shared) {
+                    break
+                }
+            }
+            pause(5)
+        }
+    }
+    detach_pty(shared, id, sub_id)
+    std.sync.Channel.close(ch)
+    std.sync.Channel.release(move ch)
+}
+
+/// Removes one PTY subscriber from shared state.
+fn detach_pty(shared: std.sync.Shared<std.sync.Mutex<DaemonState>>, id: str, sub_id: u64) {
+    shared.with_mutex { mut st: DaemonState => remove_pty_sub(mut st, id, sub_id) }
+}
+
+// --- StreamLogs ------------------------------------------------------------
+
+/// Encodes the StreamLogs acknowledgement.
+fn stream_ack(existing: u64, cursor: u64) -> str {
+    let text: str = "{\"id\":\"stream\",\"ok\":true,\"data\":{\"existing\":"
+    text.push_u64(existing)
+    text.push(",\"cursor\":")
+    text.push_u64(cursor)
+    text.push("}}")
+    text
+}
+
+/// Returns an owned copy of `text` with a trailing newline.
+pub fn with_newline(text: str) -> str {
+    let out: str = text.clone()
+    out.push("\n")
+    out
+}
+
+/// Encodes a hijack failure line.
+fn stream_error(message: str) -> str {
+    bgrun.proto.encode_error("stream", message.clone())
+}
+
+/// Serves StreamLogs: optional cursor replay, then live filtered lines.
+pub fn handle_stream_logs(
+    conn: Conn,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    query: str,
+    cursor: Option<u64>,
+    level: Option<str>,
+    filter_regex: Option<str>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.os.Libc } {
+    let job: Option<bgrun.core.Job> = job_by_query(shared, query)
+    let job = match job {
+        .Some(value) => value,
+        .None => {
+            let _ = conn_write_line(conn, stream_error("job not found"))
+            return
+        }
+    };
+    let id: str = job.id
+    let matcher: Option<regex.Matcher> = match filter_regex {
+        .Some(pattern) => match compile_regex(pattern) {
+            .Some(value) => .Some(value),
+            .None => {
+                let _ = conn_write_line(conn, stream_error("invalid filter regex: ${pattern}"))
+                return
+            }
+        },
+        .None => .None,
+    };
+    let state_dir: str = state_dir_of(shared)
+    let log_path: str = bgrun.core.log_path(state_dir, id)
+    let replayed: Vec<bgrun.proto.LogLine> = Vec.new()
+    let file_len: u64 = 0
+    if cursor is .Some(offset) {
+        file_len = file_size(log_path)
+        if file_len > offset {
+            let content: str = read_range(log_path, offset, file_len) ?? ""
+            let mut_line: u64 = count_newlines_before(log_path, offset) ?? 0
+            for raw in std.text.lines(content) {
+                mut_line += 1
+                let parsed: ParsedLine = parse_log_line(raw)
+                if stream_line_matches(parsed.content, level, matcher) {
+                    replayed.push(bgrun.proto.LogLine {
+                        line_number: mut_line,
+                        content: parsed.content,
+                        timestamp: parsed.timestamp,
+                    })
+                }
+            }
+        }
+    } else {
+        file_len = file_size(log_path)
+    }
+    let ch: std.sync.Channel<bgrun.proto.LogLine> = std.sync.Channel.unbounded<bgrun.proto.LogLine>()
+    let sink: std.sync.Sink<bgrun.proto.LogLine> = std.sync.Channel.sink(ch)
+    let sub_id: Option<u64> = shared.with_mutex { mut st: DaemonState => register_log_sub(mut st, id.clone(), move sink) }
+    let replay_count: u64 = replayed.len()
+    if !conn_write_line(conn, stream_ack(replay_count, file_len)) {
+        cleanup_stream(shared, move ch, id, sub_id)
+        return
+    }
+    for line in move replayed {
+        if !conn_write_line(conn, std.json.encode(line)) {
+            cleanup_stream(shared, move ch, id, sub_id)
+            return
+        }
+    }
+    let sub: u64 = match sub_id {
+        .Some(value) => value,
+        .None => {
+            std.sync.Channel.close(ch)
+            std.sync.Channel.release(move ch)
+            return
+        }
+    };
+    std.sync.Channel.with_receiver(ch) { rx =>
+        let next_liveness: u64 = 0
+        loop {
+            match rx.recv_timeout(100_000_000) {
+                .Ok(line) => {
+                    if stream_line_matches(line.content, level, matcher) {
+                        if !conn_write_line(conn, std.json.encode(line)) {
+                            break
+                        }
+                    }
+                }
+                .Err(std.sync.RecvTimeoutError.Timeout) => {
+                    let now: u64 = std.sys.Clock.now()
+                    if now >= next_liveness {
+                        next_liveness = now + 1_000_000_000
+                        if !job_exists(shared, id.clone()) || daemon_stopping(shared) {
+                            break
+                        }
+                    }
+                }
+                .Err(std.sync.RecvTimeoutError.Closed) => break,
+            }
+        }
+    }
+    cleanup_stream(shared, move ch, id, .Some(sub))
+}
+
+/// Removes a log subscriber and consumes its channel.
+fn cleanup_stream(
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    move ch: std.sync.Channel<bgrun.proto.LogLine>,
+    id: str,
+    sub: Option<u64>,
+) {
+    match sub {
+        .Some(sub_id) => shared.with_mutex { mut st: DaemonState => remove_log_sub(mut st, id, sub_id) },
+        .None => (),
+    }
+    std.sync.Channel.close(ch)
+    std.sync.Channel.release(move ch)
+}
+
+/// Applies the StreamLogs level/regex filters to one content string.
+pub fn stream_line_matches(content: str, level: Option<str>, matcher: Option<regex.Matcher>) -> bool {
+    content_matches_filters(content, level, matcher)
+}

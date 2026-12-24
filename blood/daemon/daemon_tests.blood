@@ -138,3 +138,97 @@ test "words join with single spaces" {
     assert join_words(words.view_of()) == "a b"
     assert join_words([]) == ""
 }
+
+test "partial lines flush at the 64 KiB cap on utf8 boundaries" {
+    let partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    partial.push_str(std.text.repeat("a", PARTIAL_MAX + 5u64))
+    let lines: Vec<str> = take_complete_lines(mut partial)
+    assert lines.len() == 1
+    assert lines[0].len() == PARTIAL_MAX
+    assert partial.len() == 5
+    partial.push_byte('\n')
+    let rest: Vec<str> = take_complete_lines(mut partial)
+    assert rest.len() == 1
+    assert rest[0] == "aaaaa"
+    assert partial.len() == 0
+
+    let u8_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    u8_buf.push_str(std.text.repeat("a", PARTIAL_MAX - 1u64))
+    u8_buf.push_str("é")
+    let capped: Vec<str> = take_complete_lines(mut u8_buf)
+    assert capped.len() == 1
+    assert capped[0].len() == PARTIAL_MAX - 1
+    assert std.text.from_utf8_lossy(u8_buf.view_of()) == "é"
+}
+
+test "poll log matches pattern spanning read chunks" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bgrun-poll")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = td.join("stdout.log")?
+        let content: str = "${std.text.repeat("a", 65534u64)}NEEDLE-tail"
+        std.sys.Fs.write(path, std.bytes.of_str(content))?
+        assert poll_log_for_pattern(path, "NEEDLE-tail", 200u64)
+        assert !poll_log_for_pattern(path, "ABSENT", 10u64)
+        assert poll_log_for_pattern(path, "", 10u64)
+
+        let bad_path: str = td.join("bad.log")?
+        let bad: std.bytes.Bytes = std.bytes.Bytes.new()
+        bad.push_byte(255u8)
+        bad.push_str("NEEDLE")
+        std.sys.Fs.write(bad_path, std.bytes.Bytes.into_vec(move bad))?
+        assert !poll_log_for_pattern(bad_path, "NEEDLE", 10u64)
+    }
+}
+
+test "log scan resets offset on shrink and replacement" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bgrun-scan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = td.join("stdout.log")?
+        let rotated: str = td.join("stdout.log.1")?
+        let pat: Vec<u8> = std.bytes.of_str("target")
+
+        let old: str = "0123456789"
+        std.sys.Fs.write(path, std.bytes.of_str(old))?
+        let carry: std.bytes.Bytes = std.bytes.Bytes.new()
+        let first: (bool, u64, Option<std.sys.FileId>) = match scan_log_file(
+            path, 0, pat.view_of(), mut carry, Option<std.sys.FileId>.None,
+        ) {
+            .Some(value) => value,
+            .None => (true, 0u64, Option<std.sys.FileId>.None),
+        }
+        assert !first.0
+        assert first.1 == old.len()
+
+        // Same path, truncated to a shorter file: the offset resets.
+        std.sys.Fs.write(path, std.bytes.of_str("target"))?
+        let second: (bool, u64, Option<std.sys.FileId>) = match scan_log_file(
+            path, first.1, pat.view_of(), mut carry, first.2,
+        ) {
+            .Some(value) => value,
+            .None => (true, 0u64, Option<std.sys.FileId>.None),
+        }
+        assert second.0
+
+        // Rotate away and recreate a same-sized file: the identity change resets.
+        std.sys.Fs.write(path, std.bytes.of_str("xxxxxxxxxx"))?
+        let third: (bool, u64, Option<std.sys.FileId>) = match scan_log_file(
+            path, 0, pat.view_of(), mut carry, Option<std.sys.FileId>.None,
+        ) {
+            .Some(value) => value,
+            .None => (true, 0u64, Option<std.sys.FileId>.None),
+        }
+        assert !third.0
+        assert third.1 == 10u64
+        std.sys.Fs.rename(path, rotated)?
+        std.sys.Fs.write(path, std.bytes.of_str("targetnnnn"))?
+        let fourth: (bool, u64, Option<std.sys.FileId>) = match scan_log_file(
+            path, third.1, pat.view_of(), mut carry, third.2,
+        ) {
+            .Some(value) => value,
+            .None => (true, 0u64, Option<std.sys.FileId>.None),
+        }
+        assert fourth.0
+    }
+}

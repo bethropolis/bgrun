@@ -1,0 +1,171 @@
+namespace bgrun.daemon
+
+// --- directories & persistence --------------------------------------------
+
+/// Creates `path` with owner-only permissions if it does not exist yet.
+pub fn ensure_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+    }
+}
+
+/// Creates a job directory (and its parents) if needed.
+pub fn ensure_job_dir(state_dir: str, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(bgrun.core.job_dir(state_dir, id))?
+}
+
+/// Atomically writes `text` to `path` (owner-only), leaving no temp file behind
+/// on failure.
+pub fn write_atomic_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+/// Persists `job`'s durable record as `meta.json`.
+pub fn write_meta(state_dir: str, job: bgrun.core.Job) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_job_dir(state_dir, job.id)?
+    let text: str = std.json.encode(job.to_record())
+    write_atomic_text(bgrun.core.meta_path(state_dir, job.id), text)?
+}
+
+/// Persists `job`'s live status as `status.json`.
+pub fn write_status(state_dir: str, job: bgrun.core.Job) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_job_dir(state_dir, job.id)?
+    let text: str = std.json.encode(job.to_status())
+    write_atomic_text(bgrun.core.status_path(state_dir, job.id), text)?
+}
+
+/// Writes both meta and status for `id` from the store, ignoring I/O errors
+/// (the daemon logs them through its stderr log elsewhere).
+pub fn persist_job(state: DaemonState, id: str) needs { std.sys.Fs } {
+    match state.store.get(id) {
+        .Some(job) => {
+            write_meta(state.state_dir, job) ?? ()
+            write_status(state.state_dir, job) ?? ()
+        }
+        .None => (),
+    }
+}
+
+/// Writes both files for every registered job.
+pub fn persist_all(state: DaemonState) needs { std.sys.Fs } {
+    for job in state.store.list_all() {
+        write_meta(state.state_dir, job) ?? ()
+        write_status(state.state_dir, job) ?? ()
+    }
+}
+
+/// Reads every job persisted under `state_dir/jobs`, deduplicating named jobs
+/// by keeping the newest `started_at` and deleting stale duplicates.
+pub fn read_all_jobs(state_dir: str) -> Vec<bgrun.core.Job> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let jobs_dir: str = bgrun.core.jobs_dir(state_dir)
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(jobs_dir)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, path: _ } => return Vec.new(),
+        err => fail err,
+    }
+    let jobs: Vec<bgrun.core.Job> = Vec.new()
+    for i in 0..entries.len() {
+        if entries[i].kind != std.sys.FileKind.Dir {
+            continue
+        }
+        let dir: str = std.path.join(jobs_dir, entries[i].name.clone())
+        let meta_file: str = std.path.join(dir, "meta.json")
+        let meta_text: str = try {
+            std.sys.Fs.read_text(meta_file)?
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, path: _ } => continue,
+            std.sys.IoError { kind: _, path: _ } => continue,
+            std.Malformed { at: _ } => continue,
+        }
+        let record: bgrun.proto.JobRecord = try {
+            std.json.decode<bgrun.proto.JobRecord>(meta_text)?
+        } catch {
+            std.json.Bad { at: _, field: _, expected: _, found: _ } => continue,
+        }
+        let status_text: Option<str> = try {
+            Option.Some(std.sys.Fs.read_text(std.path.join(dir, "status.json"))?)
+        } catch {
+            // A missing or unreadable status file leaves the record's state defaults.
+            std.sys.IoError { kind: _, path: _ } => Option.None,
+            std.Malformed { at: _ } => Option.None,
+        }
+        let status: Option<bgrun.proto.JobStatus> = match status_text {
+            .Some(text) if text.len() > 0 => try {
+                .Some(std.json.decode<bgrun.proto.JobStatus>(text)?)
+            } catch {
+                std.json.Bad { at: _, field: _, expected: _, found: _ } => .None,
+            },
+            _ => .None,
+        }
+        // A record whose timestamp does not parse is stale garbage.
+        let valid_time: bool = try {
+            std.time.parse_rfc3339(record.started_at)?
+            true
+        } catch {
+            std.Malformed { at: _ } => false,
+        }
+        if !valid_time {
+            continue
+        }
+        let job: bgrun.core.Job = match status {
+            .Some(st) => bgrun.core.Job.from_record_and_status(move record, move st),
+            .None => bgrun.core.Job.from_record(move record),
+        }
+        jobs.push(job)
+    }
+    dedupe_named(jobs, state_dir)
+}
+
+/// Keeps only the newest job per name (by `started_at`), deleting stale dirs.
+fn dedupe_named(move jobs: Vec<bgrun.core.Job>, state_dir: str) -> Vec<bgrun.core.Job> needs { std.sys.Fs } {
+    let kept: Vec<bgrun.core.Job> = Vec.new()
+    let index: std.Map<str, u64> = std.Map.new()
+    let stale: Vec<str> = Vec.new()
+    for job in move jobs {
+        let name: Option<str> = job.name.clone()
+        match name {
+            .Some(claimed) => {
+                match index.lookup_str(claimed.clone()) {
+                    .Some(pos) => {
+                        let previous: str = match kept.get_view(pos) {
+                            .Some(old) => old.started_at.clone(),
+                            .None => "",
+                        }
+                        if job.started_at > previous {
+                            match kept.get_view(pos) {
+                                .Some(old) => stale.push(old.id.clone()),
+                                .None => (),
+                            }
+                            kept.set(pos, move job) ?? ()
+                        } else {
+                            stale.push(job.id)
+                        }
+                    }
+                    .None => {
+                        let pos: u64 = kept.len()
+                        index.insert(claimed, pos)
+                        kept.push(move job)
+                    }
+                }
+            }
+            .None => kept.push(move job),
+        }
+    }
+    for i in 0..stale.len() {
+        std.sys.Fs.remove_tree(bgrun.core.job_dir(state_dir, stale[i].clone())) ?? ()
+    }
+    let out: Vec<bgrun.core.Job> = Vec.new()
+    for job in move kept {
+        let is_stale: bool = false
+        for i in 0..stale.len() {
+            if job.id == stale[i] {
+                is_stale = true
+            }
+        }
+        if !is_stale {
+            out.push(move job)
+        }
+    }
+    out
+}

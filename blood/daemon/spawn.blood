@@ -1,0 +1,368 @@
+namespace bgrun.daemon
+
+// --- process signals -------------------------------------------------------
+
+/// Sends `sig` to the process group led by `pid`.
+pub fn signal_group(pid: u32, sig: i32) -> bool needs { std.sys.ProcSys } {
+    std.sys.ProcSys.kill(0 - pid.to_i32(), sig) == 0
+}
+
+/// SIGTERM, wait up to `grace_ms` for the leader, then SIGKILL.
+pub fn terminate_group(pid: u32, grace_ms: u64) needs { std.sys.ProcSys, std.sys.Clock } {
+    let _ = signal_group(pid, std.os.SIGTERM)
+    let deadline: u64 = std.sys.Clock.now() + grace_ms * 1_000_000
+    loop {
+        if !process_alive(pid) {
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    if process_alive(pid) {
+        let _ = signal_group(pid, std.sys.SIGKILL)
+    }
+}
+
+/// Finds a free TCP port by binding an ephemeral listener, then closing it.
+pub fn find_free_port() -> Option<u16> needs { std.sys.Net } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)
+    let fd: std.os.Fd = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1 })?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .None,
+    }
+    let port: u16 = try {
+        std.sys.Net.local_port(fd)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => 0,
+    }
+    std.sys.Net.close_quiet(move fd)
+    if port == 0 {
+        .None
+    } else {
+        .Some(port)
+    }
+}
+
+// --- environment -----------------------------------------------------------
+
+/// Environment strings for a child: inherited env minus the session-binding
+/// vars, overlaid with the job's explicit entries (which win).
+pub fn env_strings(extra: std.Map<str, str>) -> Vec<str> needs { std.sys.Env } {
+    let pairs: Vec<(str, str)> = env_pairs(extra)
+    let out: Vec<str> = Vec.new()
+    for (k, v) in pairs {
+        out.push("${k}=${v}")
+    }
+    out
+}
+
+/// `(key, value)` pairs for a child environment, scrubbed and overlaid.
+pub fn env_pairs(extra: std.Map<str, str>) -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = Vec.new()
+    for (k, v) in std.sys.Env.vars() {
+        if is_scrubbed_env(k) {
+            continue
+        }
+        out.push((k.clone(), v.clone()))
+    }
+    let keys: Vec<str> = extra.keys()
+    for i in 0..keys.len() {
+        let key: str = keys[i]
+        let value: str = extra.get_str(key) ?? ""
+        put_env(mut out, key, value)
+    }
+    out
+}
+
+/// Clones an optional string, or returns `fallback`.
+pub fn opt_str_or(value: Option<str>, fallback: str) -> str {
+    match value {
+        .Some(text) => text.clone(),
+        .None => fallback,
+    }
+}
+
+/// Whether `key` binds the child to the invoker's agent session.
+pub fn is_scrubbed_env(key: str) -> bool {
+    key == "OPENCODE_SESSION_ID"
+}
+
+/// Inserts or replaces `key` in an env pair list.
+pub fn put_env(mut pairs: Vec<(str, str)>, key: str, value: str) {
+    for i in 0..pairs.len() {
+        if pairs[i].0 == key {
+            pairs[i].1 = value.clone()
+            return
+        }
+    }
+    pairs.push((key.clone(), value.clone()))
+}
+
+// --- spawn -----------------------------------------------------------------
+
+/// Spawns a job in the supervisor, storing its handles in shared state.
+pub fn spawn_job(
+    mut sup: Supervisor,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    move args: bgrun.proto.RunArgs,
+) -> SpawnReply needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Env,
+    std.sys.ProcSys, std.os.Libc, pty.PtySys, SpawnDirSys,
+} {
+    // Idempotency: a named job that is already alive is returned as-is.
+    if args.name is .Some(name) {
+        let existing: Option<bgrun.proto.JobRecord> = shared.with_mutex { mut st: DaemonState => {
+            match st.store.find_by_name(name.clone()) {
+                .Some(job) => {
+                    if job.is_alive() {
+                        .Some(job.to_record())
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None,
+            }
+        } }
+        if existing is .Some(record) {
+            return SpawnReply.Spawned { record }
+        }
+    }
+
+    let cmd: Vec<str> = args.cmd.clone()
+    if cmd.len() == 0 {
+        return SpawnReply.Failed { message: "command must not be empty" }
+    }
+
+    let now: u64 = std.sys.Clock.now()
+    let seed: u64 = now ^ (sup.seq << 17) ^ (std.os.current_pid().to_u64() << 32)
+    sup.seq += 1
+    let id: str = new_job_id(seed)
+
+    try {
+        ensure_job_dir(sup.state_dir, id)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => return SpawnReply.Failed { message: "failed to create job directory: ${kind.message()}" },
+    }
+
+    // Dynamic port allocation: bind once, hand the port over in the env.
+    let allocated: Option<u16> = match args.allocate_port {
+        .Some(variable) => {
+            match find_free_port() {
+                .Some(port) => {
+                    args.env.insert(variable, "${port}")
+                    .Some(port)
+                }
+                .None => .None,
+            }
+        }
+        .None => .None,
+    }
+
+    if args.pty && args.sandbox {
+        return SpawnReply.Failed { message: "--sandbox requires piped mode and cannot be combined with --pty" }
+    }
+
+    let started_at: str = now_rfc3339()
+    let pty_mode: bool = args.pty
+    let pid: u32 = 0
+    if pty_mode {
+        let cols: u16 = args.pty_cols ?? 80
+        let rows: u16 = args.pty_rows ?? 24
+        let options: pty.SpawnOptions = pty.SpawnOptions {
+            cwd: opt_str_or(args.cwd, ""),
+            env: pty.EnvPolicy.Clear(env_pairs(args.env)),
+            size: pty.WinSize { rows, cols, xpixel: 0, ypixel: 0 },
+            raw_win_args: .None,
+        }
+        let term: pty.Pty = try {
+            pty.Pty.spawn(cmd[0].clone(), cmd[1..], options)?
+        } catch {
+            std.sys.IoError { kind, path: _ } => return SpawnReply.Failed { message: "failed to spawn process in PTY: ${kind.message()}" },
+        }
+        pid = pty.Pty.process_id(term).raw()
+        // Hard resource limits: fail loud, never silently unlimited.
+        let limits: Limits = Limits {
+            memory_max: args.memory_max,
+            cpu_quota_pct: args.cpu_quota,
+            pids_max: args.pids_max,
+        }
+        if !limits_is_empty(limits) {
+            try {
+                let _ = setup_job_group(id, pid, limits)?
+            } catch {
+                LimitError { message } => {
+                    let _ = pty.Pty.kill_and_close(move term)
+                    std.sys.Fs.remove_tree(bgrun.core.job_dir(sup.state_dir, id)) ?? ()
+                    return SpawnReply.Failed { message }
+                }
+            }
+        }
+        sup.ptys.push_linear((id.clone(), move term))
+    } else {
+        let argv: Vec<str> = if args.sandbox { sandbox_argv(cmd.clone()) } else { cmd.clone() }
+        let rest: Vec<str> = std.slice.to_vec(argv[1..])
+        let env_list: Vec<str> = env_strings(args.env)
+        let child: PipedChild = try {
+            spawn_piped(
+                id.clone(),
+                argv[0].clone(),
+                rest,
+                opt_str_or(args.cwd, ""),
+                env_list,
+            )?
+        } catch {
+            std.sys.IoError { kind, path: _ } => return SpawnReply.Failed { message: "failed to spawn process: ${kind.message()}" },
+        }
+        pid = child.pid
+        let limits: Limits = Limits {
+            memory_max: args.memory_max,
+            cpu_quota_pct: args.cpu_quota,
+            pids_max: args.pids_max,
+        }
+        if !limits_is_empty(limits) {
+            try {
+                let _ = setup_job_group(id, pid, limits)?
+            } catch {
+                LimitError { message } => {
+                    abort_piped(mut child)
+                    std.sys.Fs.remove_tree(bgrun.core.job_dir(sup.state_dir, id)) ?? ()
+                    return SpawnReply.Failed { message }
+                }
+            }
+        }
+        sup.pipes.push(move child)
+    }
+
+    let job: bgrun.core.Job = bgrun.core.Job {
+        id: id.clone(),
+        name: args.name.clone(),
+        workspace: args.workspace.clone(),
+        cmd: cmd.clone(),
+        pid: .Some(pid),
+        state: bgrun.proto.JobState.Running,
+        started_at,
+        readiness: args.readiness.clone(),
+        restart: args.restart,
+        max_retries: args.max_retries,
+        log_max_size: args.log_max_size,
+        log_keep: args.log_keep,
+        memory_max: args.memory_max,
+        cpu_quota: args.cpu_quota,
+        pids_max: args.pids_max,
+        sandbox: args.sandbox,
+        pty: pty_mode,
+        max_runtime_ms: args.max_runtime_ms,
+        max_rss_mb: args.max_rss_mb,
+        env: args.env.clone(),
+        cwd: args.cwd.clone(),
+        allocated_port: allocated,
+        health_check: args.health_check.clone(),
+        health_interval_secs: args.health_interval_secs,
+        health_threshold: args.health_threshold,
+    }
+    let record: bgrun.proto.JobRecord = job.to_record()
+
+    let log_path: str = bgrun.core.log_path(sup.state_dir, id)
+    let log_fd: std.os.Fd = try {
+        std.sys.Fs.open(log_path, std.sys.OpenHow.Append)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            abort_child_handle(mut sup, id)
+            return SpawnReply.Failed { message: "failed to open log file: ${kind.message()}" }
+        }
+    }
+    sup.logs.push_linear((id.clone(), move log_fd))
+
+    let job_dir: str = bgrun.core.job_dir(sup.state_dir, id)
+
+    let ready_pair: (Option<Checker>, CheckerState) = match args.readiness.clone() {
+        .Some(strategy) => {
+            let pair: (Checker, CheckerState) = build_checker(move strategy, job_dir)
+            (Option<Checker>.Some(pair.0), pair.1)
+        }
+        .None => (Option<Checker>.None, CheckerState {}),
+    }
+    let ready_checker: Option<Checker> = ready_pair.0
+    let ready_state: CheckerState = ready_pair.1
+    let health_checker: Option<Checker> = match args.health_check.clone() {
+        .Some(strategy) => {
+            let pair: (Checker, CheckerState) = build_checker(move strategy, job_dir)
+            Option<Checker>.Some(pair.0)
+        }
+        .None => Option<Checker>.None,
+    }
+
+    shared.with_mutex { mut st: DaemonState => {
+        st.store.insert(job.clone())
+        persist_job(st, id)
+        st.runtime.insert(id.clone(), JobRuntime { pid, pty: pty_mode, started_ns: now })
+        st.handles.push_linear((id.clone(), JobHandles {}))
+        touch(mut st, now)
+    } }
+
+    sup.metas.push(RunningMeta {
+        id: id.clone(),
+        pid,
+        pty: pty_mode,
+        rotation: Rotation.from_job(args.log_max_size, args.log_keep),
+        out_partial: std.bytes.Bytes.new(),
+        err_partial: std.bytes.Bytes.new(),
+        ready_deadline: match args.readiness {
+            .Some(_) => .Some(now + 60_000_000_000),
+            .None => .None,
+        },
+        next_ready_poll: now + 200_000_000,
+        checker: ready_checker,
+        checker_state: ready_state,
+        max_runtime_at: match args.max_runtime_ms {
+            .Some(ms) => .Some(now + ms * 1_000_000),
+            .None => .None,
+        },
+        next_rss_poll: now + 1_000_000_000,
+        max_rss_mb: args.max_rss_mb,
+        health_at: .None,
+        health_checker,
+        health_state: CheckerState {},
+        health_interval_ns: (args.health_interval_secs ?? 10) * 1_000_000_000,
+        health_threshold: args.health_threshold ?? 3,
+        health_failures: 0,
+        kill_at: .None,
+        pty_src: std.sync.WaitSource.none(),
+    })
+
+    SpawnReply.Spawned { record }
+}
+
+/// Index of `id` in the piped child table.
+pub fn pipe_index(pipes: [PipedChild], id: str) -> Option<u64> {
+    for i in 0..pipes.len() {
+        if pipes[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Aborts and forgets a spawned child handle (used on setup failure).
+fn abort_child_handle(mut sup: Supervisor, id: str) needs { std.sys.ProcSys, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    if pipe_index(sup.pipes.view_of(), id) is .Some(i) {
+        let child: PipedChild = try {
+            sup.pipes.remove(i)?
+        } catch {
+            std.NotFound {} => return,
+        }
+        abort_piped(mut child)
+        return
+    }
+    if pair_index(sup.ptys, id) is .Some(i) {
+        let pair: (str, pty.Pty) = try {
+            sup.ptys.remove(i)?
+        } catch {
+            std.NotFound {} => return,
+        }
+        let _ = pty.Pty.kill_and_close(move pair.1)
+    }
+}

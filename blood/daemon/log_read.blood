@@ -1,0 +1,215 @@
+namespace bgrun.daemon
+
+/// Returns the last `n` log lines matching the filters, with true file line numbers.
+pub fn tail_lines(
+    state_dir: str,
+    id: str,
+    n: u64,
+    stream: Option<str>,
+    level: Option<str>,
+    filter: Option<regex.Matcher>,
+) -> Vec<bgrun.proto.LogLine> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<bgrun.proto.LogLine> = Vec.new()
+    if n == 0 {
+        return out
+    }
+    let ring: std.VecDeque<bgrun.proto.LogLine> = std.VecDeque.with_capacity(n)
+    let path: str = bgrun.core.log_path(state_dir, id)
+    let _ = bgrun.daemon.for_each_line(path) { line_no, raw =>
+        // Blank lines keep their line number but are never emitted.
+        if raw.len() == 0 {
+            return
+        }
+        let parsed: ParsedLine = parse_log_line(raw)
+        if !stream_matches(parsed.stream, stream.clone()) {
+            return
+        }
+        if !content_matches_filters(parsed.content, level, filter) {
+            return
+        }
+        if ring.len() == n {
+            let _ = ring.pop_front()
+        }
+        ring.push_back(bgrun.proto.LogLine {
+            line_number: line_no,
+            content: parsed.content,
+            timestamp: parsed.timestamp,
+        })
+    }?
+    while ring.pop_front() is .Some(line) {
+        out.push(move line)
+    }
+    out
+}
+
+/// Digest summary of a job log: totals, error/warning counts, last error.
+pub fn tail_digest(state_dir: str, id: str) -> bgrun.proto.LogDigest needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total: u64 = 0
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    let last_error: Option<str> = .None
+    let last_error_line: Option<u64> = .None
+    let path: str = bgrun.core.log_path(state_dir, id)
+    let _ = bgrun.daemon.for_each_line(path) { line_no, raw =>
+        total += 1
+        let parsed: ParsedLine = parse_log_line(raw)
+        let lower: str = parsed.content.lower()
+        if lower.contains("error") {
+            errors += 1
+            last_error = .Some(parsed.content)
+            last_error_line = .Some(line_no)
+        } else if lower.contains("warn") {
+            warnings += 1
+        }
+    }?
+    bgrun.proto.LogDigest {
+        total_lines: total,
+        errors,
+        warnings,
+        last_error,
+        last_error_line,
+    }
+}
+
+/// Size of `path` in bytes, or 0 when it is absent.
+pub fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.len
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => 0,
+    }
+}
+
+/// Counts newlines in `path[0..offset]`, for true line numbers after a byte cursor.
+pub fn count_newlines_before(path: str, offset: u64) -> u64 needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, path: _ } => return 0,
+        err => fail err,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    let remaining: u64 = offset
+    let count: u64 = 0
+    while remaining > 0 {
+        let n: u64 = try {
+            std.sys.Fs.read_some(fd, mut buf)?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => break,
+        }
+        if n == 0 {
+            break
+        }
+        let take: u64 = std.num.min(n, remaining)
+        for i in 0..take {
+            if buf.byte(i) == '\n' {
+                count += 1
+            }
+        }
+        buf.consume(take)
+        remaining -= take
+    }
+    count
+}
+
+/// Reads `path[start..end]` as lossy text, or `.None` when unreadable.
+pub fn read_range(path: str, start: u64, end: u64) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = fd.lseek(start.to_i64(), std.os.SEEK_SET) ?? return .None
+    let len: u64 = end - start
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let got: u64 = 0
+    while got < len {
+        let n: u64 = std.sys.Fs.read_some(fd, mut buf) ?? return .None
+        if n == 0 {
+            break
+        }
+        got += n
+    }
+    .Some(buf.into_str_lossy())
+}
+
+/// Applies stream/level/regex filters to `content`, numbering from `line_offset`.
+pub fn filter_content(
+    content: str,
+    line_offset: u64,
+    stream: Option<str>,
+    level: Option<str>,
+    filter: Option<regex.Matcher>,
+) -> Vec<bgrun.proto.LogLine> {
+    let out: Vec<bgrun.proto.LogLine> = Vec.new()
+    let lines: Vec<str> = std.text.lines(content)
+    for i in 0..lines.len() {
+        let parsed: ParsedLine = parse_log_line(lines[i])
+        if !stream_matches(parsed.stream, stream) {
+            continue
+        }
+        if !content_matches_filters(parsed.content, level, filter) {
+            continue
+        }
+        out.push(bgrun.proto.LogLine {
+            line_number: line_offset + i + 1,
+            content: parsed.content,
+            timestamp: parsed.timestamp,
+        })
+    }
+    out
+}
+
+/// Reads the unread tail of `stdout.log.1` when a rotation moved the cursor's file.
+pub fn read_rotated_tail(
+    dir: str,
+    cursor: u64,
+    stream: Option<str>,
+    level: Option<str>,
+    filter: Option<regex.Matcher>,
+) -> Vec<bgrun.proto.LogLine> needs { std.sys.Fs, std.os.Libc } {
+    let rotated: str = std.path.join(dir, "stdout.log.1")
+    let size: u64 = file_size(rotated)
+    if size == 0 {
+        return Vec.new()
+    }
+    let start: u64 = std.num.min(cursor, size)
+    let content: str = read_range(rotated, start, size) ?? ""
+    filter_content(content, 0, stream, level, filter)
+}
+
+/// Lines added after byte `cursor`, the new cursor, and the live generation's line base.
+pub fn diff_since(
+    state_dir: str,
+    id: str,
+    cursor: u64,
+    line_base: u64,
+    stream: Option<str>,
+    level: Option<str>,
+    filter: Option<regex.Matcher>,
+) -> (Vec<bgrun.proto.LogLine>, u64, u64) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let dir: str = bgrun.core.job_dir(state_dir, id)
+    let path: str = bgrun.core.log_path(state_dir, id)
+    let size: u64 = file_size(path)
+    if cursor > size {
+        let lines: Vec<bgrun.proto.LogLine> = read_rotated_tail(dir, cursor, stream, level, filter)
+        let live: str = read_range(path, 0, size) ?? ""
+        let new_base: u64 = std.text.lines(live).len()
+        let mut_all: Vec<bgrun.proto.LogLine> = lines
+        let live_lines: Vec<bgrun.proto.LogLine> = filter_content(live, 0, stream, level, filter)
+        for i in 0..live_lines.len() {
+            mut_all.push(live_lines[i].clone())
+        }
+        return (mut_all, size, new_base)
+    }
+    let offset: u64 = std.num.min(cursor, size)
+    if offset >= size {
+        return (Vec.new(), size, line_base)
+    }
+    let line_offset: u64 = if offset == cursor {
+        line_base
+    } else {
+        count_newlines_before(path, offset)?
+    }
+    let content: str = read_range(path, offset, size) ?? ""
+    let lines: Vec<bgrun.proto.LogLine> = filter_content(content, line_offset, stream, level, filter)
+    (lines, size, line_offset + std.text.lines(content).len())
+}

@@ -1,0 +1,399 @@
+namespace bgrun.daemon
+
+// --- event-driven supervision ----------------------------------------------
+
+/// What a ready wait source means to the daemon event loop.
+@derive(Copy)
+pub enum EventTarget {
+    Listener,
+    Signals,
+    Sigchld,
+    Wake,
+    PipeOut { index: u64 },
+    PipeErr { index: u64 },
+    PipeIn { index: u64 },
+    Pty { index: u64 },
+}
+
+/// One non-blocking read from a raw descriptor into `into`.
+/// Returns `(bytes, errno)`; `errno == 0` and `bytes == 0` means EOF.
+fn read_fd_chunk(raw: i32, mut into: std.bytes.Bytes) -> (u64, i32) needs { std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let outcome: std.Result<u64, std.os.Errno> = try {
+        .Ok(into.read_from_fd(fd, 1u64)?)
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move fd)
+    match outcome {
+        .Ok(n) => (n, 0i32),
+        .Err(err) => (0u64, err.code),
+    }
+}
+
+/// Registers `raw` with the daemon's IoSlot, or answers the invalid source on failure.
+pub fn register_raw_source(
+    mut slot: std.sync.IoSlot,
+    raw: i32,
+    interest: std.sys.Interest,
+) -> std.sync.WaitSource needs { std.sys.Poll, std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let outcome: std.Result<std.sync.WaitSource, std.sys.IoError> = try {
+        .Ok(slot.io(fd.borrow(), interest)?)
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move fd)
+    match outcome {
+        .Ok(src) => src,
+        .Err(_) => std.sync.WaitSource.none(),
+    }
+}
+
+/// Removes a source from the slot, ignoring already-gone descriptors.
+fn unregister_source(mut slot: std.sync.IoSlot, src: std.sync.WaitSource) needs { std.sys.Poll } {
+    if !src.is_valid() {
+        return
+    }
+    let _ = slot.remove(src) ?? false
+}
+
+/// Registers and drops pipe/PTY sources so the next wait watches exactly the live descriptors.
+pub fn sync_sources(
+    mut slot: std.sync.IoSlot,
+    mut sup: Supervisor,
+) needs { std.sys.Poll, std.os.Libc, pty.PtySys } {
+    for i in 0..sup.pipes.len() {
+        if sup.pipes[i].stdout_fd >= 0i32 && !sup.pipes[i].out_src.is_valid() {
+            let src: std.sync.WaitSource = register_raw_source(
+                mut slot,
+                sup.pipes[i].stdout_fd,
+                std.sys.Interest.of(.Readable),
+            )
+            if src.is_valid() {
+                sup.pipes[i].out_src = src
+            }
+        }
+        if sup.pipes[i].stdout_fd < 0i32 && sup.pipes[i].out_src.is_valid() {
+            let old: std.sync.WaitSource = sup.pipes[i].out_src
+            unregister_source(mut slot, old)
+            sup.pipes[i].out_src = std.sync.WaitSource.none()
+        }
+        if sup.pipes[i].stderr_fd >= 0i32 && !sup.pipes[i].err_src.is_valid() {
+            let src: std.sync.WaitSource = register_raw_source(
+                mut slot,
+                sup.pipes[i].stderr_fd,
+                std.sys.Interest.of(.Readable),
+            )
+            if src.is_valid() {
+                sup.pipes[i].err_src = src
+            }
+        }
+        if sup.pipes[i].stderr_fd < 0i32 && sup.pipes[i].err_src.is_valid() {
+            let old: std.sync.WaitSource = sup.pipes[i].err_src
+            unregister_source(mut slot, old)
+            sup.pipes[i].err_src = std.sync.WaitSource.none()
+        }
+        let want_in: bool = sup.pipes[i].pending_in.len() > 0u64 && sup.pipes[i].stdin_fd >= 0i32
+        if want_in && !sup.pipes[i].in_src.is_valid() {
+            let src: std.sync.WaitSource = register_raw_source(
+                mut slot,
+                sup.pipes[i].stdin_fd,
+                std.sys.Interest.of(.Writable),
+            )
+            if src.is_valid() {
+                sup.pipes[i].in_src = src
+            }
+        }
+        if !want_in && sup.pipes[i].in_src.is_valid() {
+            let old: std.sync.WaitSource = sup.pipes[i].in_src
+            unregister_source(mut slot, old)
+            sup.pipes[i].in_src = std.sync.WaitSource.none()
+        }
+        if sup.pipes[i].pending_in.len() == 0u64
+            && sup.pipes[i].close_stdin_pending
+            && sup.pipes[i].stdin_fd >= 0i32
+        {
+            close_stdin_now(mut sup.pipes[i])
+        }
+    }
+    for i in 0..sup.metas.len() {
+        let pty_fd: Option<i32> = .None
+        if sup.metas[i].pty {
+            let id: str = sup.metas[i].id.clone()
+            if pair_index(sup.ptys, id) is .Some(pi) {
+                let handle: pty.WaitHandle = pty.Pty.wait_handle(sup.ptys[pi].1)
+                pty_fd = handle.as_raw_fd()
+            }
+        }
+        match pty_fd {
+            .Some(raw) => {
+                if !sup.metas[i].pty_src.is_valid() {
+                    let src: std.sync.WaitSource = register_raw_source(
+                        mut slot,
+                        raw,
+                        std.sys.Interest.of(.Readable),
+                    )
+                    if src.is_valid() {
+                        sup.metas[i].pty_src = src
+                    }
+                }
+            }
+            .None => {
+                if sup.metas[i].pty_src.is_valid() {
+                    let old: std.sync.WaitSource = sup.metas[i].pty_src
+                    unregister_source(mut slot, old)
+                    sup.metas[i].pty_src = std.sync.WaitSource.none()
+                }
+            }
+        }
+    }
+}
+
+/// Drains queued supervisor messages from shared state.
+pub fn drain_cmd_messages(
+    mut sup: Supervisor,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Env,
+    std.sys.ProcSys, std.os.Libc, pty.PtySys, SpawnDirSys,
+} {
+    let msgs: Vec<DaemonMsg> = shared.with_mutex { mut st: DaemonState => {
+        let out: Vec<DaemonMsg> = st.cmd_msgs
+        st.cmd_msgs = Vec.new_linear<DaemonMsg>()
+        out
+    } }
+    for msg in move msgs {
+        handle_message(mut sup, shared, move msg)
+    }
+}
+
+/// Applies queued job commands (stdin, close, PTY resize) from shared state.
+pub fn drain_job_commands(
+    mut sup: Supervisor,
+    mut slot: std.sync.IoSlot,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+) needs { std.sys.Poll, std.os.Libc, pty.PtySys } {
+    let cmds: Vec<(str, JobCmd)> = shared.with_mutex { mut st: DaemonState => {
+        let out: Vec<(str, JobCmd)> = st.job_cmds
+        st.job_cmds = Vec.new()
+        out
+    } }
+    for (id, cmd) in move cmds {
+        apply_job_cmd(mut sup, mut slot, id, move cmd)
+    }
+}
+
+/// Flushes queued stdin bytes and unregisters/closes the pipe once EOF is due.
+pub fn flush_pipe_stdin(
+    mut sup: Supervisor,
+    mut slot: std.sync.IoSlot,
+    index: u64,
+) needs { std.sys.Poll, std.os.Libc } {
+    if index >= sup.pipes.len() {
+        return
+    }
+    flush_stdin(mut sup.pipes[index])
+    if sup.pipes[index].pending_in.len() == 0u64
+        && sup.pipes[index].close_stdin_pending
+        && sup.pipes[index].stdin_fd >= 0i32
+    {
+        let src: std.sync.WaitSource = sup.pipes[index].in_src
+        if src.is_valid() {
+            unregister_source(mut slot, src)
+            sup.pipes[index].in_src = std.sync.WaitSource.none()
+        }
+        close_stdin_now(mut sup.pipes[index])
+    }
+}
+
+/// Applies one command to its live pipe or PTY child.
+fn apply_job_cmd(
+    mut sup: Supervisor,
+    mut slot: std.sync.IoSlot,
+    id: str,
+    move cmd: JobCmd,
+) needs { std.sys.Poll, std.os.Libc, pty.PtySys } {
+    if pipe_index(sup.pipes.view_of(), id) is .Some(pi) {
+        match move cmd {
+            .Write { data } => {
+                let bytes: [u8] = data.view_of()
+                queue_stdin(mut sup.pipes[pi], bytes)
+                flush_pipe_stdin(mut sup, mut slot, pi)
+            }
+            .CloseStdin => {
+                queue_close_stdin(mut sup.pipes[pi])
+                flush_pipe_stdin(mut sup, mut slot, pi)
+            }
+            .Resize { cols: _, rows: _ } => (),
+        }
+        return
+    }
+    if pair_index(sup.ptys, id) is .Some(pi) {
+        match move cmd {
+            .Write { data } => {
+                let wrote: bool = try {
+                    sup.ptys[pi].1.write_all(data.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { kind: _, path: _ } => false,
+                }
+                if !wrote {
+                    return
+                }
+            }
+            .Resize { cols, rows } => {
+                let resized: bool = try {
+                    sup.ptys[pi].1.resize(pty.WinSize { rows, cols, xpixel: 0, ypixel: 0 })?
+                    true
+                } catch {
+                    std.sys.IoError { kind: _, path: _ } => false,
+                }
+                if !resized {
+                    return
+                }
+            }
+            .CloseStdin => (),
+        }
+    }
+}
+
+/// Closes and unregisters one piped output stream.
+fn close_pipe_stream(
+    mut sup: Supervisor,
+    mut slot: std.sync.IoSlot,
+    index: u64,
+    is_err: bool,
+) needs { std.sys.Poll, std.os.Libc } {
+    if is_err {
+        let src: std.sync.WaitSource = sup.pipes[index].err_src
+        if src.is_valid() {
+            unregister_source(mut slot, src)
+            sup.pipes[index].err_src = std.sync.WaitSource.none()
+        }
+        let fd: i32 = sup.pipes[index].stderr_fd
+        if fd >= 0i32 {
+            std.sys.close_raw(fd)
+            sup.pipes[index].stderr_fd = -1i32
+        }
+    } else {
+        let src: std.sync.WaitSource = sup.pipes[index].out_src
+        if src.is_valid() {
+            unregister_source(mut slot, src)
+            sup.pipes[index].out_src = std.sync.WaitSource.none()
+        }
+        let fd: i32 = sup.pipes[index].stdout_fd
+        if fd >= 0i32 {
+            std.sys.close_raw(fd)
+            sup.pipes[index].stdout_fd = -1i32
+        }
+    }
+}
+
+/// Reads one ready pipe stream until it would block, the child closes it, or a batch cap.
+pub fn drain_pipe_stream(
+    mut sup: Supervisor,
+    mut slot: std.sync.IoSlot,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    index: u64,
+    is_err: bool,
+    mut scratch: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.os.Libc } {
+    let id: str = sup.pipes[index].id.clone()
+    let label: str = if is_err { "stderr" } else { "stdout" }
+    let chunks: u64 = 0
+    while chunks < 16u64 {
+        let raw: i32 = if is_err { sup.pipes[index].stderr_fd } else { sup.pipes[index].stdout_fd }
+        if raw < 0i32 {
+            return
+        }
+        scratch.clear()
+        let (n, err) = read_fd_chunk(raw, mut scratch)
+        if err != 0i32 {
+            if err == std.os.EINTR {
+                continue
+            }
+            if err == std.os.EAGAIN {
+                break
+            }
+            close_pipe_stream(mut sup, mut slot, index, is_err)
+            return
+        }
+        if n == 0u64 {
+            close_pipe_stream(mut sup, mut slot, index, is_err)
+            return
+        }
+        process_chunk(mut sup, shared, id, label, scratch.view_of(), false)
+        chunks += 1
+    }
+}
+
+/// Reads one ready PTY stream, applies queued commands, and finalizes an exit.
+pub fn drain_pty(
+    mut sup: Supervisor,
+    mut slot: std.sync.IoSlot,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    meta_i: u64,
+    mut scratch: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.sys.Poll, std.os.Libc, pty.PtySys } {
+    if meta_i >= sup.metas.len() {
+        return false
+    }
+    let id: str = sup.metas[meta_i].id.clone()
+    let pi: u64 = pair_index(sup.ptys, id.clone()) ?? return false
+    let chunks: u64 = 0
+    while chunks < 16u64 {
+        scratch.clear()
+        let outcome: std.Result<u64, std.sys.IoError> = try {
+            .Ok(sup.ptys[pi].1.read_within(mut scratch, std.time.nanos(0u64))?)
+        } catch {
+            err => .Err(err),
+        }
+        match outcome {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                process_chunk(mut sup, shared, id, "pty", scratch.view_of(), true)
+                chunks += 1
+            }
+            .Err(_) => break,
+        }
+    }
+    match sup.ptys[pi].1.try_wait() {
+        .Some(status) => {
+            finalize_pty(mut sup, mut slot, shared, pi, move status, mut scratch)
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Reaps any children that exited and finalizes their output and state.
+pub fn reap_children(
+    mut sup: Supervisor,
+    mut slot: std.sync.IoSlot,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    mut scratch: std.bytes.Bytes,
+) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.ProcSys,
+    std.sys.Poll, std.os.Libc, pty.PtySys,
+} {
+    let i: u64 = 0
+    while i < sup.pipes.len() {
+        let pid: u32 = sup.pipes[i].pid
+        let waited: Option<std.sys.Exit> = try_wait_pid(pid)
+        match waited {
+            .Some(status) => finalize_piped(mut sup, mut slot, shared, i, move status, mut scratch),
+            .None => i += 1,
+        }
+    }
+    let j: u64 = 0
+    while j < sup.ptys.len() {
+        let exited: Option<pty.ExitStatus> = sup.ptys[j].1.try_wait()
+        match exited {
+            .Some(status) => finalize_pty(mut sup, mut slot, shared, j, move status, mut scratch),
+            .None => j += 1,
+        }
+    }
+}

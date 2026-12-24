@@ -1,0 +1,251 @@
+namespace bgrun.daemon
+
+/// Maximum bytes retained for an unterminated line before it is flushed as a
+/// log line, matching the 64 KiB screen/replay rings.
+pub const PARTIAL_MAX: u64 = 64 * 1024;
+
+/// Longest boundary-safe prefix of `bytes` capped at `max`, positive for
+/// non-empty input.
+fn capped_prefix_len(bytes: [u8], max: u64) -> u64 {
+    let cut: u64 = std.num.min(bytes.len(), max)
+    if cut == 0u64 {
+        return 0u64
+    }
+    let safe: u64 = std.bytes.utf8_safe_prefix_len(bytes, cut)
+    if safe == 0u64 { cut } else { safe }
+}
+
+/// Consumes complete newline-terminated lines from `partial` and flushes a
+/// capped prefix when an unterminated line exceeds `PARTIAL_MAX`, leaving at
+/// most `PARTIAL_MAX` trailing bytes.
+fn take_complete_lines(mut partial: std.bytes.Bytes) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    loop {
+        let len: u64 = partial.len()
+        let nl: u64 = std.bytes.find_byte(partial.view_of(), 0, len, '\n')
+        if nl < len {
+            lines.push(std.text.from_utf8_lossy(partial.view_range(0, nl)))
+            partial.consume(nl + 1)
+            continue
+        }
+        if len > PARTIAL_MAX {
+            let cut: u64 = capped_prefix_len(partial.view_of(), PARTIAL_MAX)
+            lines.push(std.text.from_utf8_lossy(partial.view_range(0, cut)))
+            partial.consume(cut)
+            continue
+        }
+        break
+    }
+    lines
+}
+
+// --- output capture --------------------------------------------------------
+
+/// Splits one output chunk into lines, appending NDJSON entries and updating
+/// the shared partial/screen/replay state.
+pub fn process_chunk(
+    mut sup: Supervisor,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    id: str,
+    label: str,
+    data: [u8],
+    is_pty: bool,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let mi: u64 = meta_index(sup.metas, id) ?? return
+    if is_pty {
+        shared.with_mutex { mut st: DaemonState => {
+            broadcast_pty(mut st, id.clone(), data)
+            record_pty_bytes(mut st, id.clone(), data)
+            touch(mut st, std.sys.Clock.now())
+        } }
+    }
+    if label == "stderr" {
+        sup.metas[mi].err_partial.push_bytes(data)
+    } else {
+        sup.metas[mi].out_partial.push_bytes(data)
+    }
+    let lines: Vec<str> = if label == "stderr" {
+        take_complete_lines(mut sup.metas[mi].err_partial)
+    } else {
+        take_complete_lines(mut sup.metas[mi].out_partial)
+    }
+    for line in move lines {
+        write_log_line(mut sup, shared, id, label, line)
+    }
+    let rest: str = if label == "stderr" {
+        std.text.from_utf8_lossy(sup.metas[mi].err_partial.view_of())
+    } else {
+        std.text.from_utf8_lossy(sup.metas[mi].out_partial.view_of())
+    }
+    shared.with_mutex { mut st: DaemonState => set_partial(mut st, id.clone(), rest) }
+    rotate_job_log(mut sup, shared, id)
+}
+
+/// Appends one scrubbed NDJSON log line, broadcasts it, and updates the screen.
+fn write_log_line(
+    mut sup: Supervisor,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    id: str,
+    label: str,
+    content: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let cleaned: str = scrub_terminal_noise(content)
+    let ts: str = now_rfc3339()
+    let entry: str = encode_log_entry(ts.clone(), label.clone(), cleaned.clone())
+    let li: u64 = pair_index(sup.logs, id.clone()) ?? return
+    let text: str = entry
+    text.push("\n")
+    std.sys.Fs.write_all(sup.logs[li].1, text) ?? ()
+    shared.with_mutex { mut st: DaemonState => {
+        let line_no: u64 = bump_line_counter(mut st, id.clone())
+        record_screen(mut st, id.clone(), cleaned.clone())
+        broadcast_log(mut st, id.clone(), bgrun.proto.LogLine {
+            line_number: line_no,
+            content: cleaned,
+            timestamp: .Some(ts),
+        })
+    } }
+}
+
+/// Rotates a job's live log when it exceeds its configured size, then
+/// reopens the descriptor and resets live line numbers.
+fn rotate_job_log(
+    mut sup: Supervisor,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    id: str,
+) needs { std.sys.Fs } {
+    let mi: u64 = meta_index(sup.metas, id) ?? return
+    let cfg: Rotation = sup.metas[mi].rotation
+    let dir: str = bgrun.core.job_dir(sup.state_dir, id)
+    let path: str = bgrun.core.log_path(sup.state_dir, id)
+    if file_size(path) <= cfg.max_bytes {
+        return
+    }
+    if !(rotate_files(dir, cfg) ?? false) {
+        return
+    }
+    let li: u64 = pair_index(sup.logs, id.clone()) ?? return
+    let new_fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return,
+    }
+    let old: std.os.Fd = std.mem.replace(mut sup.logs[li].1, move new_fd)
+    std.sys.Fs.close_quiet(move old)
+    shared.with_mutex { mut st: DaemonState => reset_line_counter(mut st, id) }
+}
+
+/// Reads new bytes from `path` at `offset`, retaining a short `carry` so a
+/// pattern spanning read chunks still matches. Resets to offset zero when the
+/// file shrinks or is replaced. Returns `(matched, next_offset, file_id)`, or
+/// `.None` when the file cannot be opened or inspected.
+fn scan_log_file(
+    path: str,
+    offset: u64,
+    pattern: [u8],
+    mut carry: std.bytes.Bytes,
+    last_id: Option<std.sys.FileId>,
+) -> Option<(bool, u64, Option<std.sys.FileId>)> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .None,
+    }
+    let id: Option<std.sys.FileId> = std.sys.Stat.file_id(stat)
+    let size: u64 = stat.len
+    let replaced: bool = match (last_id, id) {
+        (.Some(prev), .Some(now)) => prev != now,
+        (.Some(_), .None) => true,
+        _ => false,
+    }
+    let pos: u64 = if replaced || size < offset { 0 } else { offset }
+    if pos != offset {
+        carry.clear()
+    }
+    let keep: u64 = if pattern.len() > 0u64 { pattern.len() - 1 } else { 0 }
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    let window: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    let mut_pos: u64 = pos
+    while mut_pos < size {
+        scratch.clear()
+        let want: u64 = std.num.min(65536, size - mut_pos)
+        let outcome: std.Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.read_at(fd, mut_pos, want, mut scratch)?)
+        } catch {
+            err => .Err(err),
+        }
+        let got: u64 = match outcome {
+            .Ok(n) => n,
+            .Err(_) => break,
+        }
+        if got == 0u64 {
+            break
+        }
+        mut_pos += got
+        window.clear()
+        if carry.len() > 0u64 {
+            window.push_bytes(carry.view_of())
+        }
+        window.push_bytes(scratch.view_of())
+        let end: u64 = window.len()
+        let at: u64 = std.bytes.find(window.view_of(), 0, end, pattern)
+        if at < end {
+            return .Some((true, mut_pos, id))
+        }
+        carry.clear()
+        let start: u64 = if end > keep { end - keep } else { 0 }
+        if start < end {
+            carry.push_bytes(window.view_range(start, end))
+        }
+    }
+    .Some((false, mut_pos, id))
+}
+
+/// Polls a log file for `pattern` for up to `timeout_ms`, reading new bytes
+/// incrementally and resetting if the file shrinks or rotates.
+pub fn poll_log_for_pattern(path: str, pattern: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let pat: Vec<u8> = std.bytes.of_str(pattern)
+    let offset: u64 = 0
+    let carry: std.bytes.Bytes = std.bytes.Bytes.new()
+    let last_id: Option<std.sys.FileId> = .None
+    loop {
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        if pat.len() == 0u64 {
+            return true
+        }
+        match scan_log_file(path, offset, pat.view_of(), mut carry, last_id) {
+            .Some(result) => {
+                offset = result.1
+                last_id = result.2
+                if result.0 {
+                    // Confirm on the full text so non-UTF-8 logs keep matching
+                    // as empty, exactly like the previous whole-file check.
+                    let confirmed: bool = try {
+                        std.sys.Fs.read_text(path)?.contains(pattern)
+                    } catch {
+                        std.sys.IoError { kind: _, path: _ } => false,
+                        std.Malformed { at: _ } => false,
+                    }
+                    if confirmed {
+                        return true
+                    }
+                }
+            }
+            .None => {
+                offset = 0
+                carry.clear()
+                last_id = .None
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}

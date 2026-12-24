@@ -1,0 +1,195 @@
+namespace bgrun.daemon
+
+// --- linear handles --------------------------------------------------------
+
+/// Index of `id` in the handles association list.
+pub fn handles_index(handles: [(str, JobHandles)], id: str) -> Option<u64> {
+    for i in 0..handles.len() {
+        if handles[i].0 == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Adds one `StreamLogs` subscriber; releases `sink` and returns `.None` when
+/// the job has no runtime handles.
+pub fn register_log_sub(mut state: DaemonState, id: str, move sink: std.sync.Sink<bgrun.proto.LogLine>) -> Option<u64> {
+    let index: u64 = handles_index(state.handles, id) ?? {
+        std.sync.Sink.release(move sink)
+        return .None
+    }
+    let sub_id: u64 = state.next_sub
+    state.next_sub += 1
+    state.handles[index].1.log_subs.push(LogSub { id: sub_id, sink })
+    .Some(sub_id)
+}
+
+/// Adds one `Attach` subscriber and returns the replay snapshot taken under
+/// the same lock (so no byte is lost or duplicated).
+pub fn register_pty_sub(mut state: DaemonState, id: str, move sink: std.sync.Sink<std.Vec<u8>>, want_replay: bool) -> Option<(u64, std.Vec<u8>)> {
+    let index: u64 = handles_index(state.handles, id) ?? {
+        std.sync.Sink.release(move sink)
+        return .None
+    }
+    let runtime_index: u64 = state.runtime.index_of_str_opt(id) ?? {
+        std.sync.Sink.release(move sink)
+        return .None
+    }
+    let snapshot: std.Vec<u8> = if want_replay {
+        state.runtime.values_view()[runtime_index].replay.clone()
+    } else {
+        std.Vec.new()
+    }
+    let sub_id: u64 = state.next_sub
+    state.next_sub += 1
+    state.handles[index].1.pty_subs.push(PtySub { id: sub_id, sink })
+    .Some((sub_id, snapshot))
+}
+
+/// Removes and releases one log subscriber.
+pub fn remove_log_sub(mut state: DaemonState, id: str, sub_id: u64) {
+    let index: u64 = handles_index(state.handles, id) ?? return
+    let subs: u64 = state.handles[index].1.log_subs.len()
+    for i in 0..subs {
+        if state.handles[index].1.log_subs[i].id == sub_id {
+            let gone: LogSub = state.handles[index].1.log_subs.remove(i) ?? return
+            std.sync.Sink.release(move gone.sink)
+            return
+        }
+    }
+}
+
+/// Removes and releases one PTY subscriber.
+pub fn remove_pty_sub(mut state: DaemonState, id: str, sub_id: u64) {
+    let index: u64 = handles_index(state.handles, id) ?? return
+    let subs: u64 = state.handles[index].1.pty_subs.len()
+    for i in 0..subs {
+        if state.handles[index].1.pty_subs[i].id == sub_id {
+            let gone: PtySub = state.handles[index].1.pty_subs.remove(i) ?? return
+            std.sync.Sink.release(move gone.sink)
+            return
+        }
+    }
+}
+
+/// Drops every handle for `id` (job ended or was cleaned).
+pub fn clear_handles(mut state: DaemonState, id: str) {
+    let index: u64 = handles_index(state.handles, id) ?? return
+    let gone: (str, JobHandles) = state.handles.remove(index) ?? return
+    release_handles(move gone.1)
+}
+
+/// Sends `cmd` to a job's monitor, returning whether it was queued.
+pub fn send_job_cmd(mut state: DaemonState, id: str, move cmd: JobCmd) -> bool needs { std.os.EpollSys } {
+    let index: u64 = handles_index(state.handles, id) ?? return false
+    let _ = index
+    state.job_cmds.push((id.clone(), move cmd))
+    wake_supervisor(mut state)
+    true
+}
+
+/// Writes one wake byte to an eventfd, ignoring a closed or saturated queue.
+pub fn signal_wake(fd: i32) needs { std.os.EpollSys } {
+    if fd < 0i32 {
+        return
+    }
+    let one: std.os.EventFdBuf = std.os.EventFdBuf { value: 1u64 }
+    let _ = try {
+        std.os.EpollSys.eventfd_write(fd, one, 8u64)?
+    } catch {
+        std.os.Errno { code: _ } => 0i64,
+    }
+}
+
+/// Wakes the event loop after a handler changes state the supervisor watches.
+pub fn wake_supervisor(mut state: DaemonState) needs { std.os.EpollSys } {
+    signal_wake(state.wake_fd)
+}
+
+/// Delivers one structured log line to every live `StreamLogs` subscriber.
+pub fn broadcast_log(mut state: DaemonState, id: str, line: bgrun.proto.LogLine) {
+    let index: u64 = handles_index(state.handles, id) ?? return
+    let subs: u64 = state.handles[index].1.log_subs.len()
+    for i in 0..subs {
+        let _ = std.sync.Sink.try_send(state.handles[index].1.log_subs[i].sink, line.clone())
+    }
+}
+
+/// Delivers raw PTY bytes to every attached client.
+pub fn broadcast_pty(mut state: DaemonState, id: str, bytes: [u8]) {
+    let index: u64 = handles_index(state.handles, id) ?? return
+    let subs: u64 = state.handles[index].1.pty_subs.len()
+    for i in 0..subs {
+        let data: std.Vec<u8> = Vec.new()
+        data.push_bytes(bytes)
+        let _ = std.sync.Sink.try_send(state.handles[index].1.pty_subs[i].sink, move data)
+    }
+}
+
+// --- runtime buffers -------------------------------------------------------
+
+/// Appends `bytes` to `ring`, keeping at most `max` trailing bytes.
+pub fn push_ring(mut ring: Vec<u8>, bytes: [u8], max: u64) {
+    ring.push_bytes(bytes)
+    let len: u64 = ring.len()
+    if len > max {
+        std.Vec.consume(mut ring, len - max)
+    }
+}
+
+/// Appends raw PTY output to the replay ring.
+pub fn record_pty_bytes(mut state: DaemonState, id: str, bytes: [u8]) {
+    let index: u64 = state.runtime.index_of_str_opt(id) ?? return
+    let all: [JobRuntime] = state.runtime.values_view_mut()
+    push_ring(mut all[index].replay, bytes, RING_MAX)
+}
+
+/// Appends one text line to the screen ring.
+pub fn record_screen(mut state: DaemonState, id: str, text: str) {
+    let index: u64 = state.runtime.index_of_str_opt(id) ?? return
+    let all: [JobRuntime] = state.runtime.values_view_mut()
+    all[index].screen.push_str(text)
+    all[index].screen.push_byte('\n')
+    let len: u64 = all[index].screen.len()
+    if len > RING_MAX {
+        std.Vec.consume(mut all[index].screen, len - RING_MAX)
+    }
+}
+
+/// Replaces a job's unflushed-bytes snapshot (empty clears it).
+pub fn set_partial(mut state: DaemonState, id: str, bytes: [u8]) {
+    let index: u64 = state.runtime.index_of_str_opt(id) ?? return
+    let all: [JobRuntime] = state.runtime.values_view_mut()
+    all[index].partial.clear()
+    all[index].partial.push_bytes(bytes)
+}
+
+/// The job's unflushed bytes, or "" when none.
+pub fn partial_of(state: DaemonState, id: str) -> str {
+    let index: u64 = state.runtime.index_of_str_opt(id) ?? return ""
+    let all: [JobRuntime] = state.runtime.values_view()
+    std.text.from_utf8_lossy(all[index].partial.view_of())
+}
+
+/// The last 64 KiB of text output for `id`, or `.None` when unknown.
+pub fn screen_of(state: DaemonState, id: str) -> Option<Vec<u8>> {
+    let index: u64 = state.runtime.index_of_str_opt(id) ?? return .None
+    .Some(state.runtime.values_view()[index].screen.clone())
+}
+
+/// Increments and returns a job's live log line counter.
+pub fn bump_line_counter(mut state: DaemonState, id: str) -> u64 {
+    let index: u64 = state.runtime.index_of_str_opt(id) ?? return 0
+    let all: [JobRuntime] = state.runtime.values_view_mut()
+    let counter: u64 = all[index].line_counter + 1
+    all[index].line_counter = counter
+    counter
+}
+
+/// Resets a job's live log line counter after rotation.
+pub fn reset_line_counter(mut state: DaemonState, id: str) {
+    let index: u64 = state.runtime.index_of_str_opt(id) ?? return
+    let all: [JobRuntime] = state.runtime.values_view_mut()
+    all[index].line_counter = 0
+}

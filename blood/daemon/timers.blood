@@ -1,0 +1,323 @@
+namespace bgrun.daemon
+
+/// Earliest source of the next timed supervision event, or `.None` when idle.
+priv fn next_deadline(
+    sup: Supervisor,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    idle_secs: u64,
+    fallback_signals: bool,
+    fallback_sigchld: bool,
+    now: u64,
+) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..sup.pending.len() {
+        best = earlier_deadline(best, sup.pending[i].deadline)
+    }
+    for i in 0..sup.restarts.len() {
+        best = earlier_deadline(best, sup.restarts[i].at)
+    }
+    for i in 0..sup.metas.len() {
+        if sup.metas[i].ready_deadline is .Some(ready_at) {
+            best = earlier_deadline(best, ready_at)
+            best = earlier_deadline(best, sup.metas[i].next_ready_poll)
+        }
+        if sup.metas[i].health_at is .Some(at) {
+            best = earlier_deadline(best, at)
+        }
+        if sup.metas[i].max_runtime_at is .Some(at) {
+            best = earlier_deadline(best, at)
+        }
+        if sup.metas[i].max_rss_mb is .Some(_) {
+            best = earlier_deadline(best, sup.metas[i].next_rss_poll)
+        }
+        if sup.metas[i].kill_at is .Some(at) {
+            best = earlier_deadline(best, at)
+        }
+    }
+    let (last_activity, has_adopted) = shared.with_mutex { mut st: DaemonState => {
+        (st.last_activity_ns, st.adopted.len() > 0u64)
+    } }
+    if has_adopted {
+        best = earlier_deadline(best, sup.next_orphan_poll)
+    }
+    let has_handles: bool = sup.metas.len() > 0u64 || sup.pipes.len() > 0u64 || sup.ptys.len() > 0u64
+    if idle_secs > 0u64 && !has_handles && !has_adopted {
+        best = earlier_deadline(best, last_activity + idle_secs * 1_000_000_000)
+    }
+    if fallback_signals {
+        best = earlier_deadline(best, now + 100_000_000)
+    }
+    if fallback_sigchld && (sup.pipes.len() > 0u64 || sup.ptys.len() > 0u64) {
+        best = earlier_deadline(best, now + 20_000_000)
+    }
+    best
+}
+
+/// The earlier of two optional deadlines.
+fn earlier_deadline(best: Option<u64>, at: u64) -> Option<u64> {
+    match best {
+        .Some(cur) => if at < cur { .Some(at) } else { .Some(cur) },
+        .None => .Some(at),
+    }
+}
+
+/// Runs scheduled supervision work after an event or deadline: due restarts,
+/// per-job readiness/health/limit timers, orphan checks, and dependency spawns.
+pub fn run_scheduled(
+    mut sup: Supervisor,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Env,
+    std.sys.ProcSys, std.os.Libc, pty.PtySys, std.sys.Dns, SpawnDirSys,
+} {
+    tick_restarts(mut sup, shared)
+    tick_timers(mut sup, shared)
+    tick_orphans(mut sup, shared)
+    tick_pending(mut sup, shared)
+}
+
+/// Polls pending dependency spawns.
+fn tick_pending(
+    mut sup: Supervisor,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Env, std.sys.ProcSys, std.os.Libc, pty.PtySys, SpawnDirSys } {
+    let now: u64 = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < sup.pending.len() {
+        let dep: str = sup.pending[i].dep.clone()
+        let deadline: u64 = sup.pending[i].deadline
+        let dep_state: Option<bgrun.proto.JobState> = shared.with_mutex { mut st: DaemonState => {
+            match st.store.find_by_name(dep.clone()) {
+                .Some(job) => .Some(job.state),
+                .None => .None,
+            }
+        } }
+        let ready: bool = match dep_state {
+            .Some(job_state) => job_state == bgrun.proto.JobState.Ready || !bgrun.proto.JobState.is_alive(job_state),
+            .None => false,
+        }
+        if dep_state is .None {
+            let p: PendingSpawn = try { sup.pending.remove(i)? } catch { std.NotFound {} => return }
+            reply_spawn(move p.reply, SpawnReply.Failed { message: "dependency '${dep}' not found" })
+            continue
+        }
+        if ready {
+            let p: PendingSpawn = try { sup.pending.remove(i)? } catch { std.NotFound {} => return }
+            let result: SpawnReply = spawn_job(mut sup, shared, move p.args)
+            reply_spawn(move p.reply, move result)
+            continue
+        }
+        if now >= deadline {
+            let p: PendingSpawn = try { sup.pending.remove(i)? } catch { std.NotFound {} => return }
+            reply_spawn(move p.reply, SpawnReply.Failed { message: "dependency '${dep}' did not become ready within 120s" })
+            continue
+        }
+        i += 1
+    }
+}
+
+/// Runs due policy restarts.
+fn tick_restarts(
+    mut sup: Supervisor,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Env, std.sys.ProcSys, std.os.Libc, pty.PtySys, SpawnDirSys } {
+    if sup.restarts.len() == 0 {
+        return
+    }
+    let now: u64 = std.sys.Clock.now()
+    let keep: Vec<RestartDue> = Vec.new()
+    let due: Vec<str> = Vec.new()
+    let restarts: Vec<RestartDue> = sup.restarts
+    sup.restarts = Vec.new()
+    for r in move restarts {
+        if r.at <= now {
+            due.push(r.id)
+        } else {
+            keep.push(move r)
+        }
+    }
+    sup.restarts = move keep
+    for i in 0..due.len() {
+        let _ = restart_from_id(mut sup, shared, due[i].clone(), false)
+    }
+}
+
+/// Checks per-job deadlines: readiness, health, runtime/RSS limits, escalation.
+fn tick_timers(
+    mut sup: Supervisor,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.ProcSys,
+    std.os.Libc, std.sys.Dns,
+} {
+    let i: u64 = 0
+    while i < sup.metas.len() {
+        poll_ready(mut sup.metas[i], shared)
+        poll_health(mut sup.metas[i], shared)
+        poll_limits(mut sup.metas[i], shared)
+        i += 1
+    }
+}
+
+/// Polls a job's readiness checker until it fires or the 60s budget ends.
+fn poll_ready(
+    mut meta: RunningMeta,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.os.Libc, std.sys.Dns } {
+    let now: u64 = std.sys.Clock.now()
+    match meta.ready_deadline {
+        .Some(deadline) => {
+            if now >= deadline {
+                meta.ready_deadline = .None
+                return
+            }
+        }
+        .None => return,
+    }
+    if now < meta.next_ready_poll {
+        return
+    }
+    meta.next_ready_poll = now + 200_000_000
+    if meta.checker is .Some(c) {
+            let found: bool = check(c, mut meta.checker_state)
+            if found {
+                meta.ready_deadline = .None
+                meta.health_at = .Some(now + meta.health_interval_ns)
+                mark_job_ready(shared, meta.id)
+            }
+    } else {
+        meta.ready_deadline = .None
+    }
+}
+
+/// Polls health after Ready, killing the job when the threshold is breached.
+fn poll_health(
+    mut meta: RunningMeta,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.os.Libc, std.sys.Dns } {
+    let now: u64 = std.sys.Clock.now()
+    match meta.health_at {
+        .Some(at) => {
+            if now < at {
+                return
+            }
+        }
+        .None => return,
+    }
+    let (is_alive, is_ready) = shared.with_mutex { mut st: DaemonState => {
+        match st.store.get(meta.id.clone()) {
+            .Some(job) => (job.is_alive(), job.state == bgrun.proto.JobState.Ready),
+            .None => (false, false),
+        }
+    } }
+    if !is_alive {
+        meta.health_at = .None
+        return
+    }
+    if !is_ready {
+        meta.health_at = .Some(now + 1_000_000_000)
+        return
+    }
+    let ok: bool = if meta.health_checker is .Some(c) {
+        check(c, mut meta.health_state)
+    } else {
+        true
+    }
+    meta.health_at = .Some(now + meta.health_interval_ns)
+    if ok {
+        meta.health_failures = 0
+    } else {
+        meta.health_failures += 1
+        if meta.health_failures >= meta.health_threshold {
+            force_kill(shared, meta.id)
+        }
+    }
+}
+
+/// Checks max-runtime, RSS, and kill-escalation deadlines for one job.
+fn poll_limits(
+    mut meta: RunningMeta,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.ProcSys } {
+    let now: u64 = std.sys.Clock.now()
+    if meta.max_runtime_at is .Some(at) {
+        if now >= at {
+            meta.max_runtime_at = .None
+            if job_alive_query(shared, meta.id) {
+                force_kill(shared, meta.id)
+            }
+        }
+    }
+    if now >= meta.next_rss_poll {
+        meta.next_rss_poll = now + 1_000_000_000
+        if meta.max_rss_mb is .Some(max) {
+            match process_rss_mb(meta.pid) {
+                .Some(rss) => {
+                    if rss > max {
+                        force_kill(shared, meta.id)
+                    }
+                }
+                .None => (),
+            }
+        }
+    }
+    match meta.kill_at {
+        .Some(at) => {
+            if now >= at {
+                meta.kill_at = .None
+                let _ = signal_group(meta.pid, std.sys.SIGKILL)
+            }
+        }
+        .None => {
+            let killed: bool = shared.with_mutex { mut st: DaemonState => {
+                match st.store.get(meta.id.clone()) {
+                    .Some(job) => job.state == bgrun.proto.JobState.Killed,
+                    .None => false,
+                }
+            } }
+            if killed {
+                meta.kill_at = .Some(now + 5_000_000_000)
+            }
+        }
+    }
+}
+
+/// Marks a job Ready and persists it.
+fn mark_job_ready(shared: std.sync.Shared<std.sync.Mutex<DaemonState>>, id: str) needs { std.sys.Fs, std.sys.Clock } {
+    shared.with_mutex { mut st: DaemonState => {
+        match st.store.get(id.clone()) {
+            .Some(job) => {
+                if job.is_alive() {
+                    let _ = try { job.mark_ready(now_rfc3339())?; true } catch { bgrun.core.JobError.InvalidTransition { from: _, to: _ } => false }
+                    job.consecutive_failures = 0
+                    st.store.replace(job.clone())
+                    write_status(st.state_dir, job) ?? ()
+                    touch(mut st, std.sys.Clock.now())
+                }
+            }
+            .None => (),
+        }
+    } }
+}
+
+/// TERM + mark Killed + persist, used by max-runtime/RSS/health monitors.
+fn force_kill(shared: std.sync.Shared<std.sync.Mutex<DaemonState>>, id: str) needs { std.sys.ProcSys, std.sys.Fs } {
+    shared.with_mutex { mut st: DaemonState => {
+        match st.store.get(id.clone()) {
+            .Some(job) => {
+                if job.is_alive() {
+                    match job.pid {
+                        .Some(pid) => {
+                            let _ = signal_group(pid, std.os.SIGTERM)
+                        }
+                        .None => (),
+                    }
+                    let _ = try { job.transition(bgrun.proto.JobState.Killed)?; true } catch { bgrun.core.JobError.InvalidTransition { from: _, to: _ } => false }
+                    st.store.replace(job.clone())
+                    write_status(st.state_dir, job) ?? ()
+                }
+            }
+            .None => (),
+        }
+    } }
+}

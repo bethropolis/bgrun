@@ -1,0 +1,203 @@
+namespace bgrun.daemon
+
+// --- restart policy --------------------------------------------------------
+
+/// Decides whether a terminal state triggers a restart under `policy`,
+/// returning the configured base backoff.
+pub fn restart_trigger(
+    policy: bgrun.proto.RestartPolicy,
+    state: bgrun.proto.JobState,
+    was_ready: bool,
+) -> Option<u64> {
+    match policy {
+        .Never => .None,
+        .OnCrash { backoff_ms } => if state == bgrun.proto.JobState.Crashed { .Some(backoff_ms) } else { .None },
+        .OnFailure { backoff_ms } => {
+            if state == bgrun.proto.JobState.Crashed
+                || (state == bgrun.proto.JobState.Exited && !was_ready)
+            {
+                .Some(backoff_ms)
+            } else {
+                .None
+            }
+        }
+        .Always { backoff_ms } => {
+            if state == bgrun.proto.JobState.Crashed || state == bgrun.proto.JobState.Exited {
+                .Some(backoff_ms)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Exponential backoff for the `consecutive` failure, capped at 5 minutes.
+pub fn restart_delay_ms(base_ms: u64, consecutive: u32, jitter_ms: u64) -> u64 {
+    let exponent: u64 = 1u64 << std.num.min(consecutive.to_u64(), 8)
+    std.num.min(base_ms * exponent, 300_000) + jitter_ms
+}
+
+/// Schedules a policy restart for `id` if its state warrants one.
+pub fn schedule_restart_for(
+    mut sup: Supervisor,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    id: str,
+) needs { std.sys.Clock } {
+    let job: Option<bgrun.core.Job> = shared.with_mutex { mut st: DaemonState => st.store.get(id.clone()) }
+    let job = match job {
+        .Some(value) => value,
+        .None => return,
+    }
+    if job.state == bgrun.proto.JobState.Killed {
+        return
+    }
+    let policy: bgrun.proto.RestartPolicy = match job.restart {
+        .Some(value) => value,
+        .None => return,
+    }
+    let was_ready: bool = job.ready_at is .Some(_)
+    let base: u64 = match restart_trigger(policy, job.state, was_ready) {
+        .Some(value) => value,
+        .None => return,
+    }
+    if job.max_retries is .Some(max) {
+        if job.consecutive_failures >= max {
+            return
+        }
+    }
+    let backoff: u64 = std.num.max(base, 1000)
+    let now: u64 = std.sys.Clock.now()
+    let ran_long: bool = job_age_secs(job.clone()) > 10
+    let at: u64 = if ran_long {
+        shared.with_mutex { mut st: DaemonState => {
+            match st.store.get(id.clone()) {
+                .Some(job) => {
+                    job.consecutive_failures = 0
+                    let _ = st.store.replace(job)
+                }
+                .None => (),
+            }
+        } }
+        now + backoff * 1_000_000
+    } else {
+        let consecutive: u32 = job.consecutive_failures
+        let jitter: u64 = std.sys.Clock.now() % 1000
+        let delay: u64 = restart_delay_ms(backoff, consecutive, jitter)
+        shared.with_mutex { mut st: DaemonState => {
+            match st.store.get(id.clone()) {
+                .Some(job) => {
+                    job.consecutive_failures = consecutive + 1
+                    let _ = st.store.replace(job)
+                }
+                .None => (),
+            }
+        } }
+        now + delay * 1_000_000
+    }
+    sup.restarts.push(RestartDue { id: id.clone(), at })
+}
+
+/// Whole seconds the job has been running, 0 when `started_at` is unparseable.
+pub fn job_age_secs(job: bgrun.core.Job) -> u64 needs { std.sys.Clock } {
+    try {
+        let started: std.time.Timestamp = std.time.parse_rfc3339(job.started_at)?
+        let now: i64 = std.sys.Clock.wall().ns
+        if now > started.ns {
+            (now - started.ns).to_u64() / 1_000_000_000
+        } else {
+            0
+        }
+    } catch {
+        std.Malformed { at: _ } => 0,
+    }
+}
+
+/// Rebuilds spawn arguments from a stored job (dependency, PTY size and port
+/// allocation are intentionally dropped).
+pub fn run_args_from_job(move job: bgrun.core.Job) -> bgrun.proto.RunArgs {
+    bgrun.proto.RunArgs {
+        cmd: job.cmd,
+        name: job.name,
+        workspace: job.workspace,
+        readiness: job.readiness,
+        restart: job.restart,
+        max_retries: job.max_retries,
+        log_max_size: job.log_max_size,
+        log_keep: job.log_keep,
+        memory_max: job.memory_max,
+        cpu_quota: job.cpu_quota,
+        pids_max: job.pids_max,
+        sandbox: job.sandbox,
+        pty: job.pty,
+        max_runtime_ms: job.max_runtime_ms,
+        env: job.env,
+        cwd: job.cwd,
+        max_rss_mb: job.max_rss_mb,
+        health_check: job.health_check,
+        health_interval_secs: job.health_interval_secs,
+        health_threshold: job.health_threshold,
+    }
+}
+
+/// Removes the old record and spawns a fresh one, carrying restart accounting.
+pub fn restart_from_id(
+    mut sup: Supervisor,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    id: str,
+    force: bool,
+) -> SpawnReply needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Env,
+    std.sys.ProcSys, std.os.Libc, pty.PtySys, SpawnDirSys,
+} {
+    let job: Option<bgrun.core.Job> = shared.with_mutex { mut st: DaemonState => st.store.get(id.clone()) }
+    let job = match job {
+        .Some(value) => value,
+        .None => return SpawnReply.Failed { message: "job not found" },
+    }
+    if !force {
+        if !(job.state == bgrun.proto.JobState.Crashed || job.state == bgrun.proto.JobState.Exited) {
+            return SpawnReply.Failed { message: "job is not in a restartable state" }
+        }
+    }
+    if job.name is .Some(name) {
+        let taken: bool = shared.with_mutex { mut st: DaemonState => {
+            match st.store.find_by_name(name.clone()) {
+                .Some(existing) => existing.is_alive(),
+                .None => false,
+            }
+        } }
+        if taken {
+            return SpawnReply.Failed { message: "restart race: job ${name} already alive" }
+        }
+    }
+    let prior_restarts: u32 = job.restart_count
+    let prior_failures: u32 = job.consecutive_failures
+    shared.with_mutex { mut st: DaemonState => {
+        let _ = st.store.remove(id)
+        clear_handles(mut st, id)
+        let _ = st.runtime.remove(id)
+    } }
+    std.sys.Fs.remove_tree(bgrun.core.job_dir(sup.state_dir, id)) ?? ()
+    remove_job_group(id)
+    let args: bgrun.proto.RunArgs = run_args_from_job(move job)
+    let reply: SpawnReply = spawn_job(mut sup, shared, move args)
+    match reply {
+        .Spawned { record } => {
+            shared.with_mutex { mut st: DaemonState => {
+                match st.store.get(record.id) {
+                    .Some(job) => {
+                        if job.restart_count == 0 {
+                            job.restart_count = prior_restarts + 1
+                            job.consecutive_failures = prior_failures
+                            st.store.replace(job.clone())
+                            write_status(st.state_dir, job) ?? ()
+                        }
+                    }
+                    .None => (),
+                }
+            } }
+            SpawnReply.Spawned { record }
+        }
+        .Failed { message } => SpawnReply.Failed { message },
+    }
+}

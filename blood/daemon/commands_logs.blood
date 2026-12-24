@@ -1,0 +1,289 @@
+namespace bgrun.daemon
+
+// --- Tail / Diff / Screen / Export -----------------------------------------
+
+/// Strips ANSI sequences from every line's content.
+pub fn strip_lines(move lines: Vec<bgrun.proto.LogLine>) -> Vec<bgrun.proto.LogLine> {
+    let out: Vec<bgrun.proto.LogLine> = Vec.with_capacity(lines.len())
+    for i in 0..lines.len() {
+        let line: bgrun.proto.LogLine = lines[i].clone()
+        out.push(bgrun.proto.LogLine {
+            line_number: line.line_number,
+            content: strip_ansi_text(line.content),
+            timestamp: line.timestamp,
+        })
+    }
+    out
+}
+
+/// Handles `Tail` in all three modes (digest, cursor, plain/follow).
+pub fn tail_command(
+    move req_id: str,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    move args: bgrun.proto.TailArgs,
+) -> str needs { std.sys.Fs, std.os.Libc } {
+    let job: Option<bgrun.core.Job> = job_by_query(shared, args.id)
+    let job = match job {
+        .Some(value) => value,
+        .None => return bgrun.proto.encode_error(req_id, "job not found"),
+    };
+    let id: str = job.id
+    let state_dir: str = state_dir_of(shared)
+    let filter: Option<regex.Matcher> = match args.filter_regex.clone() {
+        .Some(pattern) => compile_regex(pattern),
+        .None => .None,
+    }
+    if args.digest {
+        let digest: bgrun.proto.LogDigest = tail_digest(state_dir, id) ?? bgrun.proto.LogDigest { total_lines: 0, errors: 0, warnings: 0 }
+        if args.lines > 0 {
+            let lines: Vec<bgrun.proto.LogLine> = tail_lines(state_dir, id, args.lines, args.stream, args.level, filter) ?? Vec.new()
+            let clean: Vec<bgrun.proto.LogLine> = if args.strip_ansi { strip_lines(move lines) } else { move lines }
+            return bgrun.proto.encode_ok(req_id, bgrun.proto.TailDigestResult { digest, lines: move clean })
+        }
+        return bgrun.proto.encode_ok(req_id, move digest)
+    }
+    match args.cursor {
+        .Some(cursor) => {
+            let outcome: Option<(Vec<bgrun.proto.LogLine>, u64, u64)> = try {
+                Option<(Vec<bgrun.proto.LogLine>, u64, u64)>.Some(diff_since(state_dir, id, cursor, 0, args.stream, args.level, filter)?)
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => .None,
+            }
+            match outcome {
+                .Some(result) => {
+                    let lines: Vec<bgrun.proto.LogLine> = if args.strip_ansi { strip_lines(move result.0) } else { move result.0 }
+                    bgrun.proto.encode_ok(req_id, bgrun.proto.TailResult { lines, cursor: .Some(result.1) })
+                }
+                .None => bgrun.proto.encode_error(req_id, "failed to read log"),
+            }
+        }
+        .None => {
+            let lines: Vec<bgrun.proto.LogLine> = tail_lines(state_dir, id, args.lines, args.stream, args.level, filter) ?? Vec.new()
+            let clean: Vec<bgrun.proto.LogLine> = if args.strip_ansi { strip_lines(move lines) } else { move lines }
+            let cursor: Option<u64> = if args.follow {
+                .Some(file_size(bgrun.core.log_path(state_dir, id)))
+            } else {
+                .None
+            }
+            bgrun.proto.encode_ok(req_id, bgrun.proto.TailResult { lines: clean, cursor })
+        }
+    }
+}
+
+/// Handles `Diff`: reads from the persisted cursor and advances it.
+pub fn diff_command(
+    move req_id: str,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    query: str,
+    max_lines: Option<u64>,
+    strip: bool,
+    stream: Option<str>,
+    filter_regex: Option<str>,
+) -> str needs { std.sys.Fs, std.os.Libc } {
+    let job: Option<bgrun.core.Job> = job_by_query(shared, query)
+    let job = match job {
+        .Some(value) => value,
+        .None => return bgrun.proto.encode_error(req_id, "job not found"),
+    };
+    let id: str = job.id
+    let cursor: u64 = job.last_diff_cursor
+    let line_base: u64 = job.last_diff_lines
+    let state_dir: str = state_dir_of(shared)
+    let filter: Option<regex.Matcher> = match filter_regex {
+        .Some(pattern) => compile_regex(pattern),
+        .None => .None,
+    }
+    let outcome: Option<(Vec<bgrun.proto.LogLine>, u64, u64)> = try {
+        Option<(Vec<bgrun.proto.LogLine>, u64, u64)>.Some(diff_since(state_dir, id, cursor, line_base, stream, Option<str>.None, filter)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    match outcome {
+        .Some(result) => {
+            let new_cursor: u64 = result.1
+            let new_total: u64 = result.2
+            let mut_lines: Vec<bgrun.proto.LogLine> = result.0
+            if max_lines is .Some(limit) {
+                if mut_lines.len() > limit {
+                    let cut: u64 = mut_lines.len() - limit
+                    std.Vec.drop_front(mut mut_lines, cut)
+                }
+            }
+            shared.with_mutex { mut st: DaemonState => {
+                match st.store.get(id.clone()) {
+                    .Some(job) => {
+                        job.last_diff_cursor = new_cursor
+                        job.last_diff_lines = new_total
+                        st.store.replace(job.clone())
+                        write_status(st.state_dir, job) ?? ()
+                    }
+                    .None => (),
+                }
+            } }
+            let lines: Vec<bgrun.proto.LogLine> = if strip { strip_lines(move mut_lines) } else { move mut_lines }
+            bgrun.proto.encode_ok(req_id, bgrun.proto.DiffResult { lines, cursor: new_cursor })
+        }
+        .None => bgrun.proto.encode_error(req_id, "failed to read log"),
+    }
+}
+
+/// Handles `Screen`: last N lines of the in-memory screen ring.
+pub fn screen_command(
+    move req_id: str,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    query: str,
+    n: u64,
+    strip: bool,
+) -> str {
+    let job: Option<bgrun.core.Job> = job_by_query(shared, query)
+    let id: str = match job {
+        .Some(value) => value.id,
+        .None => return bgrun.proto.encode_error(req_id, "job not found"),
+    };
+    let raw: Vec<u8> = shared.with_mutex { mut st: DaemonState => screen_of(st, id) ?? Vec.new() }
+    let text: str = std.text.from_utf8_lossy(raw.view_of())
+    let all: Vec<str> = std.text.lines(text)
+    let count: u64 = std.num.min(n, all.len())
+    let out: Vec<str> = Vec.new()
+    for i in 0..count {
+        let line: str = all[all.len() - count + i]
+        if strip {
+            out.push(strip_ansi_text(line))
+        } else {
+            out.push(line.clone())
+        }
+    }
+    bgrun.proto.encode_ok(req_id, move out)
+}
+
+/// Handles `Export`: writes filtered log history to a user path.
+pub fn export_command(
+    move req_id: str,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    query: str,
+    path: str,
+    lines: Option<u64>,
+    level: Option<str>,
+    stream: Option<str>,
+    strip: bool,
+    filter_regex: Option<str>,
+    since_ms: Option<u64>,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let job: Option<bgrun.core.Job> = job_by_query(shared, query)
+    let job = match job {
+        .Some(value) => value,
+        .None => return bgrun.proto.encode_error(req_id, "job not found"),
+    };
+    let id: str = job.id
+    let keep: u32 = job.log_keep ?? Rotation.default().keep
+    let filter: Option<regex.Matcher> = match filter_regex {
+        .Some(pattern) => match compile_regex(pattern) {
+            .Some(matcher) => .Some(matcher),
+            .None => return bgrun.proto.encode_error(req_id, "invalid filter regex: ${pattern}"),
+        },
+        .None => .None,
+    };
+    let state_dir: str = state_dir_of(shared)
+    let opts: ExportOpts = ExportOpts {
+        out_path: path.clone(),
+        lines,
+        level: level.clone(),
+        stream: stream.clone(),
+        strip_ansi: strip,
+        filter,
+        since_ms,
+    }
+    let outcome: Option<u64> = try {
+        .Some(export_logs(state_dir, id, keep, opts)?)
+    } catch {
+        ExportError { message } => return bgrun.proto.encode_error(req_id, move message),
+    }
+    match outcome {
+        .Some(written) => bgrun.proto.encode_ok(req_id, bgrun.proto.ExportResult { path: path.clone(), lines: written }),
+        .None => bgrun.proto.encode_error(req_id, "export failed"),
+    }
+}
+
+// --- Expect ----------------------------------------------------------------
+
+/// Handles `Expect`: scans the log from the start and polls forward, also
+/// matching unflushed prompt bytes.
+pub fn expect_command(
+    move req_id: str,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    query: str,
+    pattern: str,
+    is_regex: bool,
+    timeout_ms: u64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let job: Option<bgrun.core.Job> = job_by_query(shared, query)
+    let job = match job {
+        .Some(value) => value,
+        .None => return bgrun.proto.encode_error(req_id, "job not found"),
+    };
+    if !job.is_alive() {
+        return bgrun.proto.encode_error(req_id, "job is not alive")
+    }
+    let id: str = job.id
+    let matcher: Option<regex.Matcher> = if is_regex {
+        try {
+            .Some(regex.Matcher.compile(pattern, regex.CompileOptions {})?)
+        } catch {
+            regex.Refused { from: _, to: _, why } => return bgrun.proto.encode_error(req_id, "invalid regex: ${why}"),
+        }
+    } else {
+        .None
+    }
+    let state_dir: str = state_dir_of(shared)
+    let log_path: str = bgrun.core.log_path(state_dir, id)
+    let start: u64 = std.sys.Clock.now()
+    let deadline: u64 = start + timeout_ms * 1_000_000
+    let cursor: u64 = 0
+    let line_offset: u64 = 0
+    loop {
+        if std.sys.Clock.now() >= deadline {
+            return bgrun.proto.encode_ok(req_id, bgrun.proto.ExpectResult { matched: false })
+        }
+        if daemon_stopping(shared) {
+            return bgrun.proto.encode_error(req_id, "daemon shutting down")
+        }
+        let alive: bool = job_alive_query(shared, id)
+        if !alive {
+            return bgrun.proto.encode_error(req_id, "job exited before pattern was matched")
+        }
+        let size: u64 = file_size(log_path)
+        if size > cursor {
+            let content: str = read_range(log_path, cursor, size) ?? ""
+            cursor = size
+            let text_lines: Vec<str> = std.text.lines(content)
+            for i in 0..text_lines.len() {
+                let parsed: ParsedLine = parse_log_line(text_lines[i])
+                if line_hit(pattern, matcher, parsed.content) {
+                    return bgrun.proto.encode_ok(req_id, bgrun.proto.ExpectResult {
+                        matched: true,
+                        line_number: .Some(line_offset + i + 1),
+                        content: .Some(parsed.content),
+                    })
+                }
+            }
+            line_offset += text_lines.len()
+        }
+        let partial: str = shared.with_mutex { mut st: DaemonState => partial_of(st, id.clone()) }
+        if partial.len() > 0 && line_hit(pattern, matcher, partial) {
+            return bgrun.proto.encode_ok(req_id, bgrun.proto.ExpectResult {
+                matched: true,
+                line_number: .None,
+                content: .Some(partial),
+            })
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+
+/// Whether one line matches an expect pattern (substring or precompiled regex).
+pub fn line_hit(pattern: str, matcher: Option<regex.Matcher>, content: str) -> bool {
+    match matcher {
+        .Some(re) => regex.Matcher.matches(re, content),
+        .None => content.contains(pattern),
+    }
+}

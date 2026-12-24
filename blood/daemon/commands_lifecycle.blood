@@ -1,0 +1,397 @@
+namespace bgrun.daemon
+
+// --- Run / RunGroup --------------------------------------------------------
+
+/// Handles `Run`: spawn through the supervisor and return the record.
+pub fn run_command(
+    move req_id: str,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    move args: bgrun.proto.RunArgs,
+) -> str needs { std.os.EpollSys } {
+    match request_spawn(shared, move args) {
+        .Spawned { record } => bgrun.proto.encode_ok(req_id, move record),
+        .Failed { message } => bgrun.proto.encode_error(req_id, move message),
+    }
+}
+
+/// Handles `RunGroup`: spawns each job, joining failures.
+pub fn run_group_command(
+    move req_id: str,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    move jobs: Vec<bgrun.proto.RunArgs>,
+) -> str needs { std.os.EpollSys } {
+    let records: Vec<bgrun.proto.JobRecord> = Vec.new()
+    let errors: str = ""
+    for i in 0..jobs.len() {
+        let label: str = match jobs[i].name.clone() {
+            .Some(name) => name,
+            .None => "unnamed",
+        }
+        let args: bgrun.proto.RunArgs = jobs[i].clone()
+        match request_spawn(shared, move args) {
+            .Spawned { record } => records.push(move record),
+            .Failed { message } => {
+                errors.push("${label}: ${message}")
+                errors.push("; ")
+            }
+        }
+    }
+    if errors.len() == 0 {
+        bgrun.proto.encode_ok(req_id, move records)
+    } else {
+        bgrun.proto.encode_error(req_id, move errors)
+    }
+}
+
+// --- Status / List ---------------------------------------------------------
+
+/// Handles `Status`.
+pub fn status_command(
+    move req_id: str,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    query: str,
+) -> str {
+    match job_by_query(shared, query) {
+        .Some(job) => bgrun.proto.encode_ok(req_id, job.to_status()),
+        .None => bgrun.proto.encode_error(req_id, "job not found"),
+    }
+}
+
+/// Handles `List`.
+pub fn list_command(
+    move req_id: str,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    workspace: Option<str>,
+) -> str {
+    let records: Vec<bgrun.proto.JobRecord> = shared.with_mutex { mut st: DaemonState => {
+        let jobs: Vec<bgrun.core.Job> = st.store.list_workspace(workspace)
+        let out: Vec<bgrun.proto.JobRecord> = Vec.new()
+        for job in jobs {
+            out.push(job.to_record())
+        }
+        out
+    } }
+    bgrun.proto.encode_ok(req_id, move records)
+}
+
+// --- Kill / Stop / Restart -------------------------------------------------
+
+/// Handles `Kill` by id, workspace, or neither.
+pub fn kill_command(
+    move req_id: str,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    move args: bgrun.proto.KillArgs,
+) -> str needs { std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.os.EpollSys } {
+    match args.id {
+        .Some(id) => {
+            match kill_job(shared, id) {
+                .None => bgrun.proto.encode_ok(req_id, bgrun.proto.KillResult { killed: Vec.filled(1, id) }),
+                .Some(message) => bgrun.proto.encode_error(req_id, move message),
+            }
+        }
+        .None => match args.workspace {
+            .Some(workspace) => {
+                let ids: Vec<str> = shared.with_mutex { mut st: DaemonState => {
+                    let jobs: Vec<bgrun.core.Job> = st.store.list_workspace(Option<str>.Some(workspace))
+                    let out: Vec<str> = Vec.new()
+                    for job in jobs {
+                        if job.is_alive() {
+                            out.push(job.id.clone())
+                        }
+                    }
+                    out
+                } }
+                let killed: Vec<str> = Vec.new()
+                let errors: str = ""
+                for i in 0..ids.len() {
+                    match kill_job(shared, ids[i].clone()) {
+                        .None => killed.push(ids[i].clone()),
+                        .Some(message) => {
+                            errors.push("${ids[i]}: ${message}")
+                            errors.push("; ")
+                        }
+                    }
+                }
+                if errors.len() == 0 {
+                    bgrun.proto.encode_ok(req_id, bgrun.proto.KillResult { killed: move killed })
+                } else {
+                    bgrun.proto.encode_error(req_id, move errors)
+                }
+            }
+            .None => bgrun.proto.encode_error(req_id, "id or workspace is required"),
+        },
+    }
+}
+
+/// TERM + mark Killed for one job. Returns an error message, or `.None`.
+pub fn kill_job(shared: std.sync.Shared<std.sync.Mutex<DaemonState>>, query: str) -> Option<str> needs { std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.os.EpollSys } {
+    let snap: JobSnapshot = match snapshot_job(shared, query) {
+        .Some(value) => value,
+        .None => return .Some("job not found"),
+    }
+    if !snap.alive {
+        return .Some("cannot kill job: it is already in a terminal state")
+    }
+    let pid: u32 = match snap.pid {
+        .Some(value) => value,
+        .None => return .Some("job has no pid"),
+    }
+    if !signal_group(pid, std.os.SIGTERM) {
+        return .Some("failed to send SIGTERM")
+    }
+    shared.with_mutex { mut st: DaemonState => {
+        match st.store.get(snap.id.clone()) {
+            .Some(job) => {
+                let _ = try { job.transition(bgrun.proto.JobState.Killed)?; true } catch { bgrun.core.JobError.InvalidTransition { from: _, to: _ } => false }
+                st.store.replace(job.clone())
+                write_status(st.state_dir, job) ?? ()
+                touch(mut st, std.sys.Clock.now())
+            }
+            .None => (),
+        }
+        wake_supervisor(mut st)
+    } }
+    .None
+}
+
+/// Gracefully stops a job (accepts terminal ones, forcing Killed).
+pub fn stop_job(
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    query: str,
+    timeout_ms: u64,
+) -> Option<str> needs { std.sys.ProcSys, std.sys.Clock, std.sys.Fs } {
+    let snap: JobSnapshot = match snapshot_job(shared, query) {
+        .Some(value) => value,
+        .None => return .Some("job not found"),
+    }
+    if snap.alive {
+        match snap.pid {
+            .Some(pid) => terminate_group(pid, std.num.max(timeout_ms, 100)),
+            .None => (),
+        }
+    }
+    shared.with_mutex { mut st: DaemonState => {
+        match st.store.get(snap.id.clone()) {
+            .Some(job) => {
+                let ok: bool = try { job.transition(bgrun.proto.JobState.Killed)?; true } catch { bgrun.core.JobError.InvalidTransition { from: _, to: _ } => false }
+                if !ok {
+                    job.state = bgrun.proto.JobState.Killed
+                }
+                st.store.replace(job.clone())
+                write_status(st.state_dir, job) ?? ()
+                touch(mut st, std.sys.Clock.now())
+            }
+            .None => (),
+        }
+    } }
+    .None
+}
+
+/// Handles `Stop`.
+pub fn stop_command(
+    move req_id: str,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    id: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.ProcSys, std.sys.Clock, std.sys.Fs } {
+    match stop_job(shared, id, timeout_ms) {
+        .None => bgrun.proto.encode_ok(req_id, bgrun.proto.StopResult { stopped: Vec.filled(1, id.clone()) }),
+        .Some(message) => bgrun.proto.encode_error(req_id, move message),
+    }
+}
+
+/// Handles `Restart`: stop the old incarnation, then spawn a fresh one.
+pub fn restart_command(
+    move req_id: str,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    id: str,
+    timeout_ms: u64,
+) -> str needs {
+    std.sys.ProcSys, std.sys.Clock, std.sys.Fs,
+    std.os.Libc, pty.PtySys, std.os.EpollSys,
+} {
+    let job: Option<bgrun.core.Job> = job_by_query(shared, id)
+    let job = match job {
+        .Some(value) => value,
+        .None => return bgrun.proto.encode_error(req_id, "job not found"),
+    };
+    if job.is_alive() {
+        match job.pid {
+            .Some(pid) => terminate_group(pid, std.num.max(timeout_ms, 100)),
+            .None => (),
+        }
+        let old_id: str = job.id.clone()
+        shared.with_mutex { mut st: DaemonState => {
+            match st.store.get(old_id) {
+                .Some(job) => {
+                    job.state = bgrun.proto.JobState.Killed
+                    st.store.replace(job.clone())
+                    write_status(st.state_dir, job) ?? ()
+                }
+                .None => (),
+            }
+        } }
+    }
+    match request_restart(shared, job.id, true) {
+        .Spawned { record } => bgrun.proto.encode_ok(req_id, move record),
+        .Failed { message } => bgrun.proto.encode_error(req_id, move message),
+    }
+}
+
+// --- Wait ------------------------------------------------------------------
+
+/// Handles `Wait`: polls until ready/terminal or the timeout elapses.
+pub fn wait_command(
+    move req_id: str,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    query: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.Clock } {
+    let start: u64 = std.sys.Clock.now()
+    let ready: bool = false
+    let exit_code: Option<i64> = .None
+    let state_text: Option<str> = .None
+    loop {
+        let elapsed: u64 = std.sys.Clock.now() - start
+        if elapsed >= timeout_ms * 1_000_000 {
+            break
+        }
+        if daemon_stopping(shared) {
+            break
+        }
+        let found: Option<(bool, Option<i64>, Option<str>, bool)> = shared.with_mutex { mut st: DaemonState => {
+            match st.store.resolve_id(query) {
+                .Some(jid) => match st.store.get(jid) {
+                    .Some(job) => {
+                        if job.state == bgrun.proto.JobState.Ready || job.ready_at is .Some(_) {
+                            .Some((true, job.exit_code, .Some(job.state_text()), true))
+                        } else if !job.is_alive() {
+                            .Some((false, job.exit_code, .Some(job.state_text()), true))
+                        } else {
+                            .Some((false, .None, .None, false))
+                        }
+                    }
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        } }
+        match found {
+            .Some(info) => {
+                if info.0 {
+                    ready = true
+                }
+                if info.3 {
+                    exit_code = info.1
+                    state_text = info.2
+                    break
+                }
+            }
+            .None => return bgrun.proto.encode_error(req_id, "job not found"),
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    let elapsed_ms: u64 = (std.sys.Clock.now() - start) / 1_000_000
+    bgrun.proto.encode_ok(req_id, bgrun.proto.WaitResult { ready, elapsed_ms, exit_code, state: state_text })
+}
+
+// --- Send / Resize / Stats -------------------------------------------------
+
+/// Handles `Send`: queues bytes for the job's stdin (piped) or PTY master.
+pub fn send_command(
+    move req_id: str,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    query: str,
+    data: str,
+) -> str needs { std.os.EpollSys } {
+    let job: Option<bgrun.core.Job> = job_by_query(shared, query)
+    let id: str = match job {
+        .Some(value) => value.id,
+        .None => return bgrun.proto.encode_error(req_id, "job '${query}' not found"),
+    };
+    let payload: std.Vec<u8> = Vec.new()
+    payload.push_str(data)
+    let sent: bool = shared.with_mutex { mut st: DaemonState => send_job_cmd(mut st, id, JobCmd.Write { data: payload }) }
+    if sent {
+        bgrun.proto.encode_ok(req_id, bgrun.proto.SendResult { ok: true })
+    } else {
+        bgrun.proto.encode_error(req_id, "no stdin handle for job '${query}' (process may have exited or was started with --pty)")
+    }
+}
+
+/// Handles `ResizePty`.
+pub fn resize_command(
+    move req_id: str,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    query: str,
+    cols: u16,
+    rows: u16,
+) -> str needs { std.os.EpollSys } {
+    let snap: JobSnapshot = match snapshot_job(shared, query) {
+        .Some(value) => value,
+        .None => return bgrun.proto.encode_error(req_id, "job not found"),
+    };
+    let is_pty: bool = shared.with_mutex { mut st: DaemonState => {
+        match st.runtime.index_of_str_opt(snap.id.clone()) {
+            .Some(i) => {
+                let all: [JobRuntime] = st.runtime.values_view()
+                all[i].pty
+            }
+            .None => false,
+        }
+    } }
+    if !is_pty {
+        return bgrun.proto.encode_error(req_id, "no PTY master for job")
+    }
+    let sent: bool = shared.with_mutex { mut st: DaemonState => send_job_cmd(mut st, snap.id, JobCmd.Resize { cols, rows }) }
+    if sent {
+        bgrun.proto.encode_ok(req_id, bgrun.proto.ResizeResult { resized: true })
+    } else {
+        bgrun.proto.encode_error(req_id, "resize failed")
+    }
+}
+
+/// Handles `Stats` by reading `/proc/<pid>`.
+pub fn stats_command(
+    move req_id: str,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    query: str,
+) -> str needs { std.sys.Fs } {
+    let job: Option<bgrun.core.Job> = job_by_query(shared, query)
+    let job = match job {
+        .Some(value) => value,
+        .None => return bgrun.proto.encode_error(req_id, "job not found"),
+    };
+    let pid: u32 = match job.pid {
+        .Some(value) => value,
+        .None => return bgrun.proto.encode_error(req_id, "job has no pid"),
+    };
+    bgrun.proto.encode_ok(req_id, resource_stats(pid))
+}
+
+// --- Clean -----------------------------------------------------------------
+
+/// Handles `Clean`: drops terminal-state jobs and their directories.
+pub fn clean_command(
+    move req_id: str,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    workspace: Option<str>,
+) -> str needs { std.sys.Fs } {
+    let removed: u64 = shared.with_mutex { mut st: DaemonState => {
+        let targets: Vec<bgrun.core.Job> = st.store.list_workspace(workspace)
+        let count: u64 = 0
+        for job in targets {
+            if job.is_alive() {
+                continue
+            }
+            let id: str = job.id
+            let _ = st.store.remove(id)
+            clear_handles(mut st, id)
+            let _ = st.runtime.remove(id.clone())
+            std.sys.Fs.remove_tree(bgrun.core.job_dir(st.state_dir, id)) ?? ()
+            count += 1
+        }
+        count
+    } }
+    bgrun.proto.encode_ok(req_id, bgrun.proto.CleanResult { removed })
+}
