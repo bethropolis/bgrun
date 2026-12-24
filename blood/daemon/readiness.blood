@@ -1,0 +1,279 @@
+namespace bgrun.daemon
+
+/// What a readiness (or health) check probes. Pure data: the compiled regex
+/// lives in `CheckerState` so this can be matched cheaply on every poll.
+pub enum Checker {
+    LogPattern { path: str, pattern: str },
+    LogRegex { path: str, pattern: str },
+    TcpPort { port: u16 },
+    HttpPoll { url: str },
+    FileExists { path: str },
+}
+
+/// Mutable probe state carried across polls: incremental log offset and the
+/// compiled regex for a `LogRegex` checker (`.None` falls back to substring).
+pub struct CheckerState {
+    pub offset: u64 = 0,
+    pub matcher: Option<regex.Matcher> = .None,
+}
+
+/// A parsed `http://host[:port]/path` URL.
+pub struct HttpUrl {
+    pub host: str,
+    pub port: u16,
+    pub path: str,
+}
+
+/// Builds the checker for `strategy`; log checkers scan `job_dir/stdout.log`.
+pub fn build_checker(move strategy: bgrun.proto.ReadinessStrategy, job_dir: str) -> (Checker, CheckerState) {
+    let path: str = std.path.join(job_dir, "stdout.log")
+    match move strategy {
+        .LogPattern(pattern) => (
+            Checker.LogPattern { path, pattern },
+            CheckerState {},
+        ),
+        .LogPatternRegex(pattern) => {
+            let matcher: Option<regex.Matcher> = compile_regex(pattern.clone())
+            (
+                Checker.LogRegex { path, pattern },
+                CheckerState { offset: 0, matcher },
+            )
+        }
+        .TcpPort(port) => (Checker.TcpPort { port }, CheckerState {}),
+        .HttpPoll(url) => (Checker.HttpPoll { url }, CheckerState {}),
+        .FileExists(file) => (Checker.FileExists { path: file }, CheckerState {}),
+    }
+}
+
+/// Human-readable description of `checker`.
+pub fn describe_checker(checker: Checker) -> str {
+    match checker {
+        .LogPattern { path: _, pattern } => "log pattern '${pattern}'",
+        .LogRegex { path: _, pattern } => "log regex '${pattern}'",
+        .TcpPort { port } => "TCP port ${port}",
+        .HttpPoll { url } => "HTTP poll '${url}'",
+        .FileExists { path } => "file '${path}'",
+    }
+}
+
+/// Runs one probe, updating the carried state in place and returning whether
+/// it fired.
+pub fn check(
+    checker: Checker,
+    mut st: CheckerState,
+) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Dns } {
+    match checker {
+        .LogPattern { path, pattern } => {
+            let outcome: (bool, u64) = scan_log_pattern(path, st.offset, pattern)
+            st.offset = outcome.1
+            outcome.0
+        }
+        .LogRegex { path, pattern } => {
+            let outcome: (bool, u64) = if st.matcher is .Some(re) {
+                scan_log_regex(path, st.offset, re)
+            } else {
+                scan_log_pattern(path, st.offset, pattern)
+            }
+            st.offset = outcome.1
+            outcome.0
+        }
+        .TcpPort { port } => tcp_probe(port),
+        .HttpPoll { url } => http_probe(url),
+        .FileExists { path } => std.sys.Fs.exists(path) ?? false,
+    }
+}
+
+/// Reads complete NDJSON lines after `offset`, returning the text and how many
+/// bytes it covers. A trailing partial line is held back for the next poll.
+priv fn read_complete_lines(path: str, offset: u64) -> (str, u64) needs { std.sys.Fs, std.os.Libc } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return ("", 0),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        let _ = fd.lseek(offset.to_i64(), std.os.SEEK_SET)?
+    } catch {
+        std.os.Errno { code: _ } => return ("", 0),
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    let n: u64 = try {
+        std.sys.Fs.read_some(fd, mut buf)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => 0,
+    }
+    if n == 0 {
+        return ("", 0)
+    }
+    let total: u64 = buf.len()
+    let last: u64 = 0
+    let pos: u64 = 0
+    while pos < total {
+        let nl: u64 = std.bytes.find_byte(buf.view_of(), pos, total, '\n')
+        if nl == total {
+            break
+        }
+        last = nl + 1
+        pos = nl + 1
+    }
+    if last == 0 {
+        return ("", 0)
+    }
+    (std.text.from_utf8_lossy(buf.view_range(0, last)), last)
+}
+
+/// Scans new complete log lines for a substring of their decoded content.
+priv fn scan_log_pattern(path: str, offset: u64, pattern: str) -> (bool, u64) needs { std.sys.Fs, std.os.Libc } {
+    let (text, consumed) = read_complete_lines(path, offset)
+    if consumed == 0 {
+        return (false, offset)
+    }
+    let found: bool = false
+    for raw in std.text.lines(text) {
+        let parsed: ParsedLine = parse_log_line(raw)
+        if parsed.content.contains(pattern) {
+            found = true
+        }
+    }
+    (found, offset + consumed)
+}
+
+/// Scans new complete log lines for a regex match of their decoded content.
+priv fn scan_log_regex(path: str, offset: u64, matcher: regex.Matcher) -> (bool, u64) needs { std.sys.Fs, std.os.Libc } {
+    let (text, consumed) = read_complete_lines(path, offset)
+    if consumed == 0 {
+        return (false, offset)
+    }
+    let found: bool = false
+    for raw in std.text.lines(text) {
+        let parsed: ParsedLine = parse_log_line(raw)
+        if regex.Matcher.matches(matcher, parsed.content) {
+            found = true
+        }
+    }
+    (found, offset + consumed)
+}
+
+/// Whether `127.0.0.1:port` accepts a TCP connection.
+pub fn tcp_probe(port: u16) -> bool needs { std.sys.Net } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port)
+    let timeout: std.os.Timespec = std.os.Timespec { sec: 0, nsec: 500_000_000 }
+    let fd: std.os.Fd = try {
+        std.sys.Net.connect(addr, .Some(timeout))?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return false,
+    }
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+/// Parses an `http://` URL; `.None` for other schemes or malformed input.
+pub fn parse_http_url(url: str) -> Option<HttpUrl> {
+    let rest: str = try {
+        std.text.strip_prefix(url, "http://")?
+    } catch {
+        std.NotFound {} => return .None,
+    }
+    let slash: Option<u64> = try {
+        .Some(std.text.find(rest, "/")?)
+    } catch {
+        std.NotFound {} => .None,
+    }
+    let authority: str = match slash {
+        .Some(at) => rest[0..at],
+        .None => rest
+    }
+    let path: str = match slash {
+        .Some(at) => rest[at..],
+        .None => "/"
+    }
+    if authority.len() == 0 {
+        return .None
+    }
+    let colon: Option<u64> = try {
+        .Some(std.text.find(authority, ":")?)
+    } catch {
+        std.NotFound {} => .None,
+    }
+    let host: str = match colon {
+        .Some(at) => authority[0..at],
+        .None => authority
+    }
+    let port: u16 = match colon {
+        .Some(at) => std.num.parse_u16(authority[(at + 1)..]) ?? 80,
+        .None => 80,
+    }
+    .Some(HttpUrl { host: host.clone(), port, path: path.clone() })
+}
+
+/// Whether `url` answers with a 2xx status over plain HTTP.
+pub fn http_probe(url: str) -> bool needs { std.sys.Net, std.sys.Dns } {
+    let parsed: HttpUrl = match parse_http_url(url) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let addr: Option<std.sys.SocketAddr> = resolve_v4(parsed.host, parsed.port)
+    let sock = match addr {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let timeout: std.os.Timespec = std.os.Timespec { sec: 0, nsec: 500_000_000 }
+    let fd: std.os.Fd = try {
+        std.sys.Net.connect(sock, .Some(timeout))?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return false,
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let request: str = "GET ${parsed.path} HTTP/1.0\r\nHost: ${parsed.host}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, request) ?? return false
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let got: u64 = std.sys.Net.recv_upto(fd, mut buf, 4096) ?? return false
+    if got == 0 {
+        return false
+    }
+    let text: str = buf.into_str_lossy()
+    let nl: u64 = std.text.find(text, "\r\n") ?? text.len()
+    let first: str = text[0..nl]
+    let code: u16 = parse_status_code(first) ?? return false
+    code >= 200 && code < 300
+}
+
+/// Resolves `host` to one IPv4 socket address (numeric IPv4, localhost, or DNS).
+pub fn resolve_v4(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if host == "localhost" {
+        return .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port))
+    }
+    try {
+        let ip: std.sys.IpAddr = std.sys.IpAddr.parse(host)?
+        return .Some(std.sys.SocketAddr.from_ip(ip, port))
+    } catch {
+        std.Malformed { at: _ } => (),
+    }
+    let addrs: Vec<str> = std.sys.Dns.resolve(host) ?? return .None
+    for i in 0..addrs.len() {
+        try {
+            let ip: std.sys.IpAddr = std.sys.IpAddr.parse(addrs[i])?
+            return .Some(std.sys.SocketAddr.from_ip(ip, port))
+        } catch {
+            std.Malformed { at: _ } => continue,
+        }
+    }
+    .None
+}
+
+/// Parses the status code out of `HTTP/1.x NNN ...`.
+pub fn parse_status_code(line: str) -> Option<u16> {
+    let space: u64 = try {
+        std.text.find(line, " ")?
+    } catch {
+        std.NotFound {} => return .None,
+    }
+    let code_text: str = line[(space + 1)..].trim()
+    let end: u64 = try {
+        std.text.find(code_text, " ")?
+    } catch {
+        std.NotFound {} => code_text.len(),
+    }
+    .Some(std.num.parse_u16(code_text[0..end]) ?? 0)
+}

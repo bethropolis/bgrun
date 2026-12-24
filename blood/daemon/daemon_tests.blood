@@ -1,0 +1,140 @@
+namespace bgrun.daemon
+
+test "scrub keeps SGR colors and drops terminal reports" {
+    // Cursor position report, device attributes, keyboard protocol, modifyOtherKeys.
+    assert scrub_terminal_noise("\x1b[35;10R") == ""
+    assert scrub_terminal_noise("\x1b[?62;22;52c") == ""
+    assert scrub_terminal_noise("\x1b[?0u") == ""
+    assert scrub_terminal_noise("\x1b[>0q") == ""
+    // DCS and OSC strings, both terminators.
+    assert scrub_terminal_noise("\x1bP>|ghostty 1.3.1-arch2\x1b\\") == ""
+    assert scrub_terminal_noise("\x1bP1+r696E646E=\x1b\\") == ""
+    assert scrub_terminal_noise("\x1b]11;rgb:1e1e/1e1e/2e2e\x1b\\") == ""
+    assert scrub_terminal_noise("\x1b]11;rgb:1e1e/1e1e/2e2e\x07") == ""
+    // Cursor movement / erase noise.
+    assert scrub_terminal_noise("\x1b[1F") == ""
+    assert scrub_terminal_noise("\x1b[2E") == ""
+    assert scrub_terminal_noise("\x1b[K") == ""
+    assert scrub_terminal_noise("\x1b[J") == ""
+    assert scrub_terminal_noise("\x1b[?25l") == ""
+    assert scrub_terminal_noise("\x1b[?25h") == ""
+    assert scrub_terminal_noise("\x1b[42G") == ""
+    assert scrub_terminal_noise("Downloading... \x1b[1F\x1b[K\x1b[1F\x1b[Kfoo 50%\x1b[?25h") == "Downloading... foo 50%"
+    // SGR survives.
+    assert scrub_terminal_noise("\x1b[31mhello\x1b[0m") == "\x1b[31mhello\x1b[0m"
+    assert scrub_terminal_noise("hello \x1b[35;10R world \x1b[?0u!") == "hello  world !"
+    // Unterminated sequences are kept rather than swallowed.
+    assert scrub_terminal_noise("a\x1b[31") == "a\x1b[31"
+    assert scrub_terminal_noise("a\x1b]0;title") == "a\x1b]0;title"
+}
+
+test "strip_ansi_text removes SGR too" {
+    assert strip_ansi_text("\x1b[1;35m>>> \x1b[0m") == ">>> "
+    assert strip_ansi_text("plain") == "plain"
+    assert strip_ansi_text("a\x1b[31mb\x1b[0mc") == "abc"
+}
+
+test "http url parsing" {
+    let url = parse_http_url("http://localhost:3000/health") ?? HttpUrl { host: "", port: 0, path: "" }
+    assert url.host == "localhost"
+    assert url.port == 3000
+    assert url.path == "/health"
+    let bare = parse_http_url("http://127.0.0.1") ?? HttpUrl { host: "", port: 0, path: "" }
+    assert bare.host == "127.0.0.1"
+    assert bare.port == 80
+    assert bare.path == "/"
+    assert parse_http_url("https://example.com/x") is .None
+    assert parse_http_url("http://") is .None
+}
+
+test "http status line parsing" {
+    assert parse_status_code("HTTP/1.1 200 OK") == .Some(200)
+    assert parse_status_code("HTTP/1.0 404 Not Found") == .Some(404)
+    assert parse_status_code("garbage") is .None
+}
+
+test "restart trigger matrix" {
+    let crashed = bgrun.proto.JobState.Crashed
+    let exited = bgrun.proto.JobState.Exited
+    let killed = bgrun.proto.JobState.Killed
+    assert restart_trigger(bgrun.proto.RestartPolicy.Never, crashed, false) is .None
+    assert restart_trigger(bgrun.proto.RestartPolicy.Never, exited, true) is .None
+    assert restart_trigger(bgrun.proto.RestartPolicy.OnCrash { backoff_ms: 1000 }, crashed, false) == .Some(1000)
+    assert restart_trigger(bgrun.proto.RestartPolicy.OnCrash { backoff_ms: 1000 }, exited, false) is .None
+    assert restart_trigger(bgrun.proto.RestartPolicy.OnCrash { backoff_ms: 1000 }, exited, true) is .None
+    assert restart_trigger(bgrun.proto.RestartPolicy.OnFailure { backoff_ms: 2000 }, crashed, true) == .Some(2000)
+    assert restart_trigger(bgrun.proto.RestartPolicy.OnFailure { backoff_ms: 2000 }, exited, false) == .Some(2000)
+    assert restart_trigger(bgrun.proto.RestartPolicy.OnFailure { backoff_ms: 2000 }, exited, true) is .None
+    assert restart_trigger(bgrun.proto.RestartPolicy.Always { backoff_ms: 500 }, crashed, false) == .Some(500)
+    assert restart_trigger(bgrun.proto.RestartPolicy.Always { backoff_ms: 500 }, exited, true) == .Some(500)
+    assert restart_trigger(bgrun.proto.RestartPolicy.Always { backoff_ms: 500 }, killed, false) is .None
+}
+
+test "restart backoff doubles, caps, and adds jitter" {
+    assert restart_delay_ms(1000, 0, 0) == 1000
+    assert restart_delay_ms(1000, 1, 0) == 2000
+    assert restart_delay_ms(1000, 2, 7) == 4007
+    // exponent caps at 8 (256x) and the delay caps at 5 minutes.
+    assert restart_delay_ms(1000, 99, 0) == 256000
+    assert restart_delay_ms(100_000, 8, 0) == 300000
+}
+
+test "log line parsing falls back to raw text" {
+    let parsed = parse_log_line("{\"t\":\"2026-01-01T00:00:00.000Z\",\"s\":\"stdout\",\"c\":\"hello\"}")
+    assert parsed.stream == .Some("stdout")
+    assert parsed.timestamp == .Some("2026-01-01T00:00:00.000Z")
+    assert parsed.content == "hello"
+    let raw = parse_log_line("not json at all")
+    assert raw.stream is .None
+    assert raw.content == "not json at all"
+}
+
+test "stream filter semantics" {
+    assert stream_matches(.None, .None)
+    assert stream_matches(.Some("stdout"), .None)
+    assert stream_matches(.Some("stdout"), .Some("stdout"))
+    assert !stream_matches(.Some("stderr"), .Some("stdout"))
+    assert !stream_matches(.None, .Some("stdout"))
+}
+
+test "rotation config resolves defaults and clamps keep" {
+    let d = Rotation.default()
+    assert d.max_bytes == 50 * 1024 * 1024
+    assert d.keep == 1
+    let over = Rotation.from_job(.Some(1024), .Some(3))
+    assert over.max_bytes == 1024 && over.keep == 3
+    assert Rotation.from_job(.None, .Some(0)).keep == 1
+    assert Rotation.from_job(.None, .None).max_bytes == d.max_bytes
+}
+
+test "cpu max content scales percent to quota" {
+    assert cpu_max_content(50) == "50000 100000"
+    assert cpu_max_content(100) == "100000 100000"
+    assert cpu_max_content(200) == "200000 100000"
+}
+
+test "job ids are uuid-shaped and unique-ish" {
+    let a = new_job_id(1)
+    let b = new_job_id(2)
+    assert a.len() == 36
+    assert a.byte(8) == '-' && a.byte(13) == '-' && a.byte(18) == '-' && a.byte(23) == '-'
+    assert a != b
+}
+
+test "optional string helper clones or falls back" {
+    assert opt_str_or(.Some("x"), "y") == "x"
+    assert opt_str_or(.None, "y") == "y"
+}
+
+test "session env scrub covers the agent binding" {
+    assert is_scrubbed_env("OPENCODE_SESSION_ID")
+    assert !is_scrubbed_env("HOME")
+}
+
+test "words join with single spaces" {
+    let words: Vec<str> = Vec.new()
+    words.push("a")
+    words.push("b")
+    assert join_words(words.view_of()) == "a b"
+    assert join_words([]) == ""
+}

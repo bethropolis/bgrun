@@ -161,13 +161,14 @@ test "similar job names prefer containment then prefix" {
     assert hits.get(0)? == "web-server"
 }
 
-test "readiness tags round trip at the wire boundary" {
-    let rust: str = bgrun.cli.rust_readiness_tags("{\"readiness\":{\"LogPattern\":\"up\"},\"health_check\":{\"TcpPort\":80}}")
-    assert std.text.contains(rust, "\"log_pattern\":\"up\"")
-    assert std.text.contains(rust, "\"tcp_port\":80")
-    let back: str = bgrun.cli.blood_readiness_tags(rust)
-    assert std.text.contains(back, "\"LogPattern\":\"up\"")
-    assert std.text.contains(back, "\"TcpPort\":80")
+test "readiness tags keep the daemon snake_case spelling" {
+    let wire: str = "{\"readiness\":{\"log_pattern\":\"up\"},\"health_check\":{\"tcp_port\":80}}"
+    let same: str = bgrun.cli.rust_readiness_tags(wire.clone())
+    assert same == wire
+    let back: str = bgrun.cli.blood_readiness_tags(same)
+    assert back == wire
+    let strategy: bgrun.proto.ReadinessStrategy = std.json.decode<bgrun.proto.ReadinessStrategy>("{\"log_pattern\":\"up\"}")?
+    assert strategy == bgrun.proto.ReadinessStrategy.LogPattern("up")
 }
 
 test "short ids are UTF-8 safe" {

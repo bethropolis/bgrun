@@ -59,11 +59,11 @@ test "job state rejects unknown variant" {
 }
 
 test "readiness encodes serde externally tagged shapes" {
-    assert std.json.encode(ReadinessStrategy.LogPattern("sub")) == "{\"LogPattern\":\"sub\"}"
+    assert std.json.encode(ReadinessStrategy.LogPattern("sub")) == "{\"log_pattern\":\"sub\"}"
     assert std.json.encode(ReadinessStrategy.LogPatternRegex("^Hi \\d+$")) == "{\"log_pattern_regex\":\"^Hi \\\\d+$\"}"
-    assert std.json.encode(ReadinessStrategy.HttpPoll("http://localhost:1/health")) == "{\"HttpPoll\":\"http://localhost:1/health\"}"
-    assert std.json.encode(ReadinessStrategy.TcpPort(3000)) == "{\"TcpPort\":3000}"
-    assert std.json.encode(ReadinessStrategy.FileExists("/tmp/ready")) == "{\"FileExists\":\"/tmp/ready\"}"
+    assert std.json.encode(ReadinessStrategy.HttpPoll("http://localhost:1/health")) == "{\"http_poll\":\"http://localhost:1/health\"}"
+    assert std.json.encode(ReadinessStrategy.TcpPort(3000)) == "{\"tcp_port\":3000}"
+    assert std.json.encode(ReadinessStrategy.FileExists("/tmp/ready")) == "{\"file_exists\":\"/tmp/ready\"}"
 }
 
 test "readiness decodes each shape and round trips" {
@@ -82,11 +82,11 @@ test "readiness decodes each shape and round trips" {
 }
 
 test "readiness tags and probe classification" {
-    assert ReadinessStrategy.LogPattern("x").tag() == "LogPattern"
+    assert ReadinessStrategy.LogPattern("x").tag() == "log_pattern"
     assert ReadinessStrategy.LogPatternRegex("x").tag() == "log_pattern_regex"
-    assert ReadinessStrategy.HttpPoll("x").tag() == "HttpPoll"
-    assert ReadinessStrategy.TcpPort(1).tag() == "TcpPort"
-    assert ReadinessStrategy.FileExists("x").tag() == "FileExists"
+    assert ReadinessStrategy.HttpPoll("x").tag() == "http_poll"
+    assert ReadinessStrategy.TcpPort(1).tag() == "tcp_port"
+    assert ReadinessStrategy.FileExists("x").tag() == "file_exists"
     assert ReadinessStrategy.HttpPoll("x").is_probe()
     assert ReadinessStrategy.TcpPort(1).is_probe()
     assert !ReadinessStrategy.LogPattern("x").is_probe()
@@ -106,7 +106,7 @@ test "readiness rejects unknown tag" {
 
 test "readiness rejects wrong payload type" {
     let failed = try {
-        let _: ReadinessStrategy = std.json.decode<ReadinessStrategy>("{\"LogPattern\":7}")?
+        let _: ReadinessStrategy = std.json.decode<ReadinessStrategy>("{\"log_pattern\":7}")?
         false
     } catch {
         std.json.Bad { .. } => true,
@@ -116,7 +116,7 @@ test "readiness rejects wrong payload type" {
 
 test "readiness rejects out of range port" {
     let failed = try {
-        let _: ReadinessStrategy = std.json.decode<ReadinessStrategy>("{\"TcpPort\":70000}")?
+        let _: ReadinessStrategy = std.json.decode<ReadinessStrategy>("{\"tcp_port\":70000}")?
         false
     } catch {
         std.json.Bad { .. } => true,
@@ -126,7 +126,7 @@ test "readiness rejects out of range port" {
 
 test "readiness rejects multi member object" {
     let failed = try {
-        let _: ReadinessStrategy = std.json.decode<ReadinessStrategy>("{\"TcpPort\":1,\"HttpPoll\":\"x\"}")?
+        let _: ReadinessStrategy = std.json.decode<ReadinessStrategy>("{\"tcp_port\":1,\"http_poll\":\"x\"}")?
         false
     } catch {
         std.json.Bad { .. } => true,
@@ -136,7 +136,7 @@ test "readiness rejects multi member object" {
 
 test "readiness rejects bare string" {
     let failed = try {
-        let _: ReadinessStrategy = std.json.decode<ReadinessStrategy>("\"LogPattern\"")?
+        let _: ReadinessStrategy = std.json.decode<ReadinessStrategy>("\"log_pattern\"")?
         false
     } catch {
         std.json.Bad { .. } => true,

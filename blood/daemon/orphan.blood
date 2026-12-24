@@ -1,0 +1,68 @@
+namespace bgrun.daemon
+
+/// Re-adopts persisted live jobs: still-running pids are monitored, dead ones
+/// are marked Crashed.
+pub fn readopt_all(shared: std.sync.Shared<std.sync.Mutex<DaemonState>>) needs { std.sys.Fs, std.sys.ProcSys } {
+    shared.with_mutex { mut st: DaemonState => {
+        let all: Vec<bgrun.core.Job> = st.store.list_all()
+        for job in move all {
+            if !(job.state == bgrun.proto.JobState.Running || job.state == bgrun.proto.JobState.Ready) {
+                continue
+            }
+            let pid: u32 = match job.pid {
+                .Some(value) => value,
+                .None => continue,
+            }
+            let alive: bool = process_alive(pid) && pid_matches_cmdline(pid, job.cmd.view_of())
+            if alive {
+                st.adopted.insert(job.id.clone(), pid)
+            } else {
+                job.state = bgrun.proto.JobState.Crashed
+                st.store.replace(job.clone())
+                write_status(st.state_dir, job) ?? ()
+            }
+        }
+    } }
+}
+
+/// Polls re-adopted orphan pids every two seconds.
+fn tick_orphans(
+    mut sup: Supervisor,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.ProcSys } {
+    let now: u64 = std.sys.Clock.now()
+    if now < sup.next_orphan_poll {
+        return
+    }
+    sup.next_orphan_poll = now + 2_000_000_000
+    let crashed: Vec<str> = Vec.new()
+    shared.with_mutex { mut st: DaemonState => {
+        let ids: Vec<str> = st.adopted.keys()
+        for i in 0..ids.len() {
+            let id: str = ids[i].clone()
+            let pid: u32 = st.adopted.get_str(id.clone()) ?? 0
+            if pid == 0 || !process_alive(pid) {
+                let _ = st.adopted.remove(id.clone())
+                match st.store.get(id.clone()) {
+                    .Some(job) => {
+                        if job.is_alive() {
+                            job.exit_code = .Some(-1)
+                            let _ = try { job.transition(bgrun.proto.JobState.Crashed)?; true } catch { bgrun.core.JobError.InvalidTransition { from: _, to: _ } => false }
+                            st.store.replace(job.clone())
+                            write_status(st.state_dir, job) ?? ()
+                            crashed.push(id)
+                        }
+                    }
+                    .None => (),
+                }
+            }
+        }
+        if crashed.len() > 0 {
+            touch(mut st, std.sys.Clock.now())
+        }
+    } }
+    for i in 0..crashed.len() {
+        schedule_restart_for(mut sup, shared, crashed[i].clone())
+    }
+}
+

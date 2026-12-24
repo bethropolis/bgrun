@@ -1,5 +1,272 @@
 namespace bgrun.daemon
 
+/// bgrun daemon entry point.
+///
+/// The CLI has already detached the process (`BGRUN_DAEMONIZED`), so this just
+/// runs: sets up private directories and the Unix socket, re-adopts persisted
+/// jobs, serves connections and supervises children until a signal or the
+/// idle timeout asks for shutdown.
 pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+    } {
+        run_daemon()
+    }
+}
+
+/// Idle timeout seconds from `BGRUN_IDLE_TIMEOUT` (default 60; 0 disables).
+pub fn idle_timeout_secs() -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var("BGRUN_IDLE_TIMEOUT") {
+        .Some(text) => std.num.parse_u64(text.trim()) ?? 60,
+        .None => 60,
+    }
+}
+
+/// Creates `path` as a private (0700) directory, refusing symlinks and
+/// directories owned by another user. Returns false on refusal.
+pub fn private_dir(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if std.sys.Fs.exists(path) ?? false {
+        let stat: std.sys.Stat = try {
+            std.sys.Fs.lstat(path)?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => return false,
+        }
+        if stat.kind == std.sys.FileKind.Symlink {
+            return false
+        }
+    } else {
+        std.sys.Fs.make_dir_all(path) ?? return false
+    }
+    let dir: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) ?? return false
+    defer std.sys.Fs.close_quiet(move dir)
+    let borrowed: std.os.BorrowedFd = std.os.Fd.borrow(dir)
+    let meta: std.sys.CStat = borrowed.fstat() ?? return false
+    let uid: u32 = std.os.current_euid() ?? 0
+    if std.sys.stat_uid(meta) != uid {
+        return false
+    }
+    std.os.fchmod(borrowed.raw_fd(), 0o700) ?? ()
+    true
+}
+
+/// Refuses to start when another daemon already answers on `socket_path`,
+/// removing a stale socket file otherwise. Returns an error message, or `.None`.
+pub fn prepare_socket(socket_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    if !(std.sys.Fs.exists(socket_path) ?? false) {
+        return .None
+    }
+    let live: Option<std.os.Fd> = try {
+        .Some(std.sys.Unix.connect(socket_path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    match live {
+        .Some(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            .Some("another bgrun daemon is already listening on ${socket_path}")
+        }
+        .None => {
+            std.sys.Fs.remove(socket_path) ?? ()
+            .None
+        }
+    }
+}
+
+/// Closes a signal watcher, ignoring the I/O error.
+fn close_watcher(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    std.sys.Signals.close(move w) ?? ()
+}
+
+/// The signal set the daemon watches: INT and TERM stop it, HUP is drained
+/// and ignored so closing a terminal never kills background jobs.
+fn watched_signals() -> Vec<std.sys.Signal> {
+    let signals: Vec<std.sys.Signal> = Vec.new()
+    signals.push(std.sys.Signal.Int)
+    signals.push(std.sys.Signal.Term)
+    signals.push(std.sys.Signal.Hup)
+    signals
+}
+
+/// Terminates every live job (TERM, 3s, KILL) and consumes the supervisor.
+pub fn shutdown_jobs(
+    move sup: Supervisor,
+    shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.os.Libc, pty.PtySys } {
+    let pids: Vec<u32> = shared.with_mutex { mut st: DaemonState => {
+        let out: Vec<u32> = Vec.new()
+        for job in st.store.list_all() {
+            if job.is_alive() {
+                match job.pid {
+                    .Some(pid) => out.push(pid),
+                    .None => (),
+                }
+            }
+        }
+        out
+    } }
+    for i in 0..pids.len() {
+        let _ = signal_group(pids[i], std.os.SIGTERM)
+    }
+    if pids.len() > 0 {
+        std.sys.Clock.sleep(std.time.seconds(3))
+    }
+    for i in 0..pids.len() {
+        let _ = signal_group(pids[i], std.sys.SIGKILL)
+    }
+    release_supervisor(move sup)
+    shared.with_mutex { mut st: DaemonState => {
+        let all: Vec<bgrun.core.Job> = st.store.list_all()
+        for job in move all {
+            if job.is_alive() {
+                job.state = bgrun.proto.JobState.Killed
+                st.store.replace(job.clone())
+                write_status(st.state_dir, job) ?? ()
+            }
+        }
+    } }
+}
+
+/// Sets up state and socket, then serves until shutdown. Returns the exit code.
+fn run_daemon() -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Unix,
+    std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.ProcSys,
+    std.os.Libc, pty.PtySys, std.tasks.Tasks, std.sys.Dns,
+} {
+    let _ = std.sys.Env.var("BGRUN_DAEMONIZED")
+    let uid: u32 = std.os.current_euid() ?? 0
+    let fallback: str = "/tmp/bgrun-${uid}"
+    let state_dir: str = bgrun.core.state_dir_or(
+        std.sys.Env.var("XDG_DATA_HOME"),
+        std.sys.Env.var("HOME"),
+        fallback.clone(),
+    )
+    let socket_path: str = bgrun.core.socket_path_from(std.sys.Env.var("XDG_RUNTIME_DIR"), fallback)
+    let idle_secs: u64 = idle_timeout_secs()
+    let now: u64 = std.sys.Clock.now()
+
+    if !private_dir(state_dir.clone()) {
+        std.sys.Stdio.eprintln("bgrun-daemon: cannot use state directory ${state_dir}")
+        return 1
+    }
+    if !private_dir(bgrun.core.jobs_dir(state_dir.clone())) {
+        std.sys.Stdio.eprintln("bgrun-daemon: cannot use jobs directory")
+        return 1
+    }
+    let socket_dir: str = std.path.parent_in(std.path.PathFlavor.Posix, socket_path.clone()) ?? state_dir.clone()
+    if !private_dir(socket_dir) {
+        std.sys.Stdio.eprintln("bgrun-daemon: cannot use socket directory")
+        return 1
+    }
+    match prepare_socket(socket_path.clone()) {
+        .Some(message) => {
+            std.sys.Stdio.eprintln("bgrun-daemon: ${message}")
+            return 1
+        }
+        .None => (),
+    }
+
+    let pid_text: str = "${std.os.current_pid()}"
+    std.sys.Fs.write_atomic(bgrun.core.pidfile_path(state_dir.clone()), pid_text) ?? ()
+
+    let listener: std.os.Fd = try {
+        std.sys.Unix.listen(socket_path.clone(), 128)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            std.sys.Stdio.eprintln("bgrun-daemon: cannot listen on ${socket_path}: ${kind.message()}")
+            return 1
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    std.os.fchmod(std.os.Fd.borrow(listener).raw_fd(), 0o600) ?? ()
+
+    let watcher: std.sys.SignalWatcher = try {
+        std.sys.Signals.open(watched_signals())?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            std.sys.Stdio.eprintln("bgrun-daemon: cannot watch signals: ${kind.message()}")
+            return 1
+        }
+    }
+    defer close_watcher(move watcher)
+
+    let initial: DaemonState = DaemonState.new(state_dir.clone(), socket_path.clone(), now)
+    let loaded: Vec<bgrun.core.Job> = read_all_jobs(state_dir.clone()) ?? Vec.new()
+    for job in move loaded {
+        initial.store.insert(job)
+    }
+    let shared: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex(initial)
+    readopt_all(shared)
+
+    let cmd_ch: std.sync.Channel<DaemonMsg> = std.sync.Channel.unbounded<DaemonMsg>()
+    // Keep one sink alive for the daemon's lifetime: minting and dropping a
+    // transient sink would otherwise close the channel.
+    let cmd_keepalive: std.sync.Sink<DaemonMsg> = std.sync.Channel.sink(cmd_ch)
+    let sup: Supervisor = Supervisor.new(state_dir.clone(), now)
+
+    scope {
+        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let stop: bool = false
+        while !stop {
+            // Signals: INT/TERM stop, HUP is deliberately swallowed.
+            match std.sys.Signals.try_recv(watcher) ?? .None {
+                .Some(sig) => match sig {
+                    .Int | .Term => stop = true,
+                    .Hup => (),
+                    _ => (),
+                },
+                .None => (),
+            }
+            // Idle auto-shutdown: only when no job is alive.
+            let active: u64 = shared.with_mutex { mut st: DaemonState => alive_count(st) }
+            if active > 0 {
+                shared.with_mutex { mut st: DaemonState => touch(mut st, std.sys.Clock.now()) }
+            } else if idle_secs > 0 {
+                let last: u64 = shared.with_mutex { mut st: DaemonState => st.last_activity_ns }
+                if std.sys.Clock.now() - last >= idle_secs * 1_000_000_000 {
+                    stop = true
+                }
+            }
+            // Accept pending connections.
+            let accepted: u64 = 0
+            while accepted < 64 {
+                let client: Option<std.os.Fd> = try {
+                    .Some(std.sys.Unix.accept(listener)?)
+                } catch {
+                    std.sys.IoError { kind: _, path: _ } => .None,
+                }
+                match client {
+                    .Some(fd) => {
+                        let raw: i32 = std.os.into_raw(move fd)
+                        let cfd: std.os.Fd = std.os.from_raw(raw)
+                        std.sys.Net.set_nonblocking(cfd, true) ?? ()
+                        let _ = std.os.into_raw(move cfd)
+                        handles.push_linear(fork { handle_connection(raw, shared, cmd_ch) })
+                    }
+                    .None => break,
+                }
+            }
+            supervisor_tick(mut sup, shared, cmd_ch)
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        shared.with_mutex { mut st: DaemonState => st.shutting_down = true }
+        shutdown_jobs(move sup, shared)
+        handles.drain_with { move t => { let _ = std.tasks.Task.join_ok(move t) } }
+    }
+
+    std.sys.Fs.remove(socket_path) ?? ()
+    std.sys.Fs.remove(bgrun.core.pidfile_path(state_dir)) ?? ()
+    std.sync.Sink.release(move cmd_keepalive)
+    let leftover: Vec<DaemonMsg> = std.sync.Channel.into_vec(move cmd_ch)
+    for msg in move leftover {
+        discard_message(move msg)
+    }
+    std.sync.Shared.release_mutex_with(move shared) { move value =>
+        release_state(move value)
+    }
     0
 }

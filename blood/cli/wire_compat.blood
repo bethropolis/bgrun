@@ -1,30 +1,19 @@
 namespace bgrun.cli
 
-// The Rust daemon names ReadinessStrategy variants in snake_case
-// (`{"log_pattern":"..."}`), while bgrun.proto's hand-written codec currently
-// emits the CamelCase variant names. Until proto is corrected, the CLI
-// translates at the wire boundary in both directions.
+// serde's `rename_all = "snake_case"` names ReadinessStrategy variants
+// `log_pattern`, `http_poll`, `tcp_port`, and `file_exists`;
+// `log_pattern_regex` is spelled explicitly. `bgrun.proto` encodes and decodes
+// those exact names, so these boundary helpers are identity transforms kept
+// for callers that historically normalized tags.
 
-/// CamelCase readiness tags as bgrun.proto writes them -> Rust snake_case.
+/// Readiness tags already use the daemon's snake_case spelling.
 pub fn rust_readiness_tags(move text: str) -> str {
-    let out: str = text
-    out = std.text.replace(out, "\"LogPatternRegex\":", "\"log_pattern_regex\":")
-    out = std.text.replace(out, "\"LogPattern\":", "\"log_pattern\":")
-    out = std.text.replace(out, "\"HttpPoll\":", "\"http_poll\":")
-    out = std.text.replace(out, "\"TcpPort\":", "\"tcp_port\":")
-    out = std.text.replace(out, "\"FileExists\":", "\"file_exists\":")
-    out
+    text
 }
 
-/// Rust snake_case readiness tags -> the CamelCase names bgrun.proto reads.
+/// Readiness tags already use the daemon's snake_case spelling.
 pub fn blood_readiness_tags(move text: str) -> str {
-    let out: str = text
-    out = std.text.replace(out, "\"log_pattern_regex\":", "\"LogPatternRegex\":")
-    out = std.text.replace(out, "\"log_pattern\":", "\"LogPattern\":")
-    out = std.text.replace(out, "\"http_poll\":", "\"HttpPoll\":")
-    out = std.text.replace(out, "\"tcp_port\":", "\"TcpPort\":")
-    out = std.text.replace(out, "\"file_exists\":", "\"FileExists\":")
-    out
+    text
 }
 
 /// A request frame from an already-encoded command object.

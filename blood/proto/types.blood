@@ -38,11 +38,11 @@ pub fn JobState.is_alive(state: JobState) -> bool {
 /// Strategy for detecting when a job is ready to serve traffic.
 ///
 /// Uses serde's externally tagged shape with a bare payload:
-/// - `{"LogPattern":"sub"}`
+/// - `{"log_pattern":"sub"}`
 /// - `{"log_pattern_regex":"pat"}`
-/// - `{"HttpPoll":"url"}`
-/// - `{"TcpPort":3000}`
-/// - `{"FileExists":"path"}`
+/// - `{"http_poll":"url"}`
+/// - `{"tcp_port":3000}`
+/// - `{"file_exists":"path"}`
 ///
 /// The standard derive would wrap tuple payloads as `{"LogPattern":{"0":"sub"}}`,
 /// so the codec is written by hand.
@@ -58,11 +58,11 @@ pub enum ReadinessStrategy {
 /// The wire tag of `strategy`.
 pub fn ReadinessStrategy.tag(strategy: ReadinessStrategy) -> str {
     match strategy {
-        .LogPattern(_) => "LogPattern",
+        .LogPattern(_) => "log_pattern",
         .LogPatternRegex(_) => "log_pattern_regex",
-        .HttpPoll(_) => "HttpPoll",
-        .TcpPort(_) => "TcpPort",
-        .FileExists(_) => "FileExists",
+        .HttpPoll(_) => "http_poll",
+        .TcpPort(_) => "tcp_port",
+        .FileExists(_) => "file_exists",
     }
 }
 
@@ -113,19 +113,19 @@ pub fn ReadinessStrategy.from_value(value: std.json.Value) -> ReadinessStrategy 
             }
             let tag: str = keys.get(0).clone()
             let payload: std.json.Value = values.get(0).clone()
-            if tag == "LogPattern" {
+            if tag == "log_pattern" {
                 return .LogPattern(readiness_payload_str(tag, payload)?)
             }
             if tag == "log_pattern_regex" {
                 return .LogPatternRegex(readiness_payload_str(tag, payload)?)
             }
-            if tag == "HttpPoll" {
+            if tag == "http_poll" {
                 return .HttpPoll(readiness_payload_str(tag, payload)?)
             }
-            if tag == "FileExists" {
+            if tag == "file_exists" {
                 return .FileExists(readiness_payload_str(tag, payload)?)
             }
-            if tag == "TcpPort" {
+            if tag == "tcp_port" {
                 match payload.as_u64() {
                     .Some(port) if port <= std.u16.MAX.to_u64() => return .TcpPort(port.to_u16()),
                     _ => fail readiness_bad_payload(tag, "a u16 port"),
@@ -150,11 +150,11 @@ pub fn ReadinessStrategy.from_value(value: std.json.Value) -> ReadinessStrategy 
 impl std.Json for ReadinessStrategy {
     fn to_json(strategy: Self, mut out: [u8], mut at: u64) {
         let value: std.json.Value = match strategy {
-            .LogPattern(pattern) => readiness_tagged("LogPattern", std.json.Value.Str { value: pattern.clone() }),
+            .LogPattern(pattern) => readiness_tagged("log_pattern", std.json.Value.Str { value: pattern.clone() }),
             .LogPatternRegex(pattern) => readiness_tagged("log_pattern_regex", std.json.Value.Str { value: pattern.clone() }),
-            .HttpPoll(url) => readiness_tagged("HttpPoll", std.json.Value.Str { value: url.clone() }),
-            .TcpPort(port) => readiness_tagged("TcpPort", std.json.Value.from_u64(port.to_u64())),
-            .FileExists(path) => readiness_tagged("FileExists", std.json.Value.Str { value: path.clone() }),
+            .HttpPoll(url) => readiness_tagged("http_poll", std.json.Value.Str { value: url.clone() }),
+            .TcpPort(port) => readiness_tagged("tcp_port", std.json.Value.from_u64(port.to_u64())),
+            .FileExists(path) => readiness_tagged("file_exists", std.json.Value.Str { value: path.clone() }),
         }
         std.Json.to_json(value, mut out, mut at)
     }

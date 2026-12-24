@@ -1,0 +1,149 @@
+namespace bgrun.daemon
+
+/// Linux `USER_HZ`, the unit of `/proc/<pid>/stat` time fields.
+pub const CLOCK_TICKS: u64 = 100
+
+/// Bytes per memory page on the supported Linux targets.
+pub const PAGE_BYTES: u64 = 4096
+
+/// One parsed `/proc/<pid>/stat`.
+pub struct ProcStat {
+    pub utime: u64,
+    pub stime: u64,
+    pub starttime: u64,
+    pub rss_pages: u64,
+}
+
+/// Total system uptime in seconds from `/proc/uptime`, or 0 when unreadable.
+pub fn system_uptime_secs() -> u64 needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text("/proc/uptime") ?? "0"
+    let dot: u64 = std.text.find(text, ".") ?? text.len()
+    let whole: str = text[0..dot]
+    std.num.parse_u64(whole.trim()) ?? 0
+}
+
+/// Parses `/proc/<pid>/stat`, or `.None` when the process is gone.
+///
+/// The `comm` field may contain spaces and parentheses, so fields are counted
+/// after the last `)`.
+pub fn read_proc_stat(pid: u32) -> Option<ProcStat> needs { std.sys.Fs } {
+    let path: str = "/proc/${pid}/stat"
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .None,
+        std.Malformed { at: _ } => return .None,
+    }
+    let close: u64 = std.text.rfind(text, ")") ?? 0
+    if close == 0 || close + 1 >= text.len() {
+        return .None
+    }
+    let rest: str = text[(close + 1)..].trim()
+    let utime: u64 = 0
+    let stime: u64 = 0
+    let starttime: u64 = 0
+    let rss_pages: u64 = 0
+    let index: u64 = 0
+    for token in rest.split(" ") {
+        if token.len() == 0 {
+            continue
+        }
+        if index == 11 {
+            utime = std.num.parse_u64(token) ?? 0
+        } else if index == 12 {
+            stime = std.num.parse_u64(token) ?? 0
+        } else if index == 19 {
+            starttime = std.num.parse_u64(token) ?? 0
+        } else if index == 21 {
+            rss_pages = std.num.parse_u64(token) ?? 0
+        }
+        index += 1
+    }
+    .Some(ProcStat { utime, stime, starttime, rss_pages })
+}
+
+/// Resident set size of `pid` in MiB, or `.None` when it is gone.
+pub fn process_rss_mb(pid: u32) -> Option<u64> needs { std.sys.Fs } {
+    match read_proc_stat(pid) {
+        .Some(stat) => .Some(stat.rss_pages * PAGE_BYTES / (1024 * 1024)),
+        .None => .None,
+    }
+}
+
+/// CPU percent (of one core), resident MiB, and uptime seconds for `pid`.
+///
+/// CPU is the process's lifetime average: `(utime + stime) / uptime`.
+pub fn resource_stats(pid: u32) -> bgrun.proto.ResourceStats needs { std.sys.Fs } {
+    match read_proc_stat(pid) {
+        .Some(stat) => {
+            let uptime: u64 = system_uptime_secs()
+            let started_secs: u64 = stat.starttime / CLOCK_TICKS
+            let run_secs: u64 = if uptime > started_secs { uptime - started_secs } else { 0 }
+            let cpu_secs: f64 = (stat.utime + stat.stime).to_f64() / CLOCK_TICKS.to_f64()
+            let cpu_pct: f32 = if run_secs > 0 {
+                (cpu_secs / run_secs.to_f64() * 100.0).to_f32()
+            } else {
+                0.0f32
+            }
+            bgrun.proto.ResourceStats {
+                cpu_pct,
+                rss_mb: stat.rss_pages * PAGE_BYTES / (1024 * 1024),
+                uptime_secs: run_secs,
+            }
+        }
+        .None => bgrun.proto.ResourceStats { cpu_pct: 0.0f32, rss_mb: 0, uptime_secs: 0 },
+    }
+}
+
+/// Whether `pid` exists (signal 0 succeeds).
+pub fn process_alive(pid: u32) -> bool needs { std.sys.ProcSys } {
+    std.sys.ProcSys.kill(pid.to_i32(), 0) == 0
+}
+
+/// Reads `/proc/<pid>/cmdline` as argument strings (empty when unreadable).
+pub fn process_cmdline(pid: u32) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let text: str = try {
+        std.sys.Fs.read_text("/proc/${pid}/cmdline")?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return out,
+        std.Malformed { at: _ } => return out,
+    }
+    for part in text.split("\u{0}") {
+        if part.len() > 0 {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+/// Whether the process at `pid` looks like the job's command.
+///
+/// Guards PID reuse after a daemon restart: `kill(pid, 0)` alone would adopt
+/// an unrelated process and later signal it.
+pub fn pid_matches_cmdline(pid: u32, cmd: [str]) -> bool needs { std.sys.Fs } {
+    let argv: Vec<str> = process_cmdline(pid)
+    if cmd.len() == 0 || argv.len() == 0 {
+        return false
+    }
+    let first: str = cmd[0]
+    for arg in argv {
+        if arg == first {
+            return true
+        }
+    }
+    let job: str = join_words(cmd)
+    join_words(argv.view_of()).contains(job)
+}
+
+/// Joins words with single spaces.
+pub fn join_words(words: [str]) -> str {
+    let out: str = ""
+    for i in 0..words.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        out.push(words[i])
+    }
+    out
+}
