@@ -1,0 +1,251 @@
+namespace bgrun.tui
+
+// ── stream supervisor ──────────────────────────────────────────────────────
+
+/// Which viewport stream a job gets.
+@derive(std.Eq, Copy)
+pub enum StreamKind {
+    /// Raw PTY attach; keystrokes go back through `Command.Send`.
+    Pty,
+    /// `StreamLogs` from the beginning, replayed into the same vt terminal.
+    Logs,
+}
+
+/// A request to (re)target the viewport stream.
+pub enum StreamCmd {
+    Start { id: str, kind: StreamKind },
+    Stop,
+}
+
+/// The poll token registered for a stream socket.
+priv const STREAM_TOKEN: std.sys.Token = std.sys.Token { raw: 7u64 }
+
+/// The poll wait slice: short enough that `stop` and a new selection are seen
+/// promptly, long enough to idle cheaply.
+priv const STREAM_WAIT_NS: u64 = 50_000_000u64
+
+/// Waits for the next stream command while checking `stop`.
+fn next_stream_cmd(cmds: std.sync.Channel<StreamCmd>, stop: std.sync.Atomic<u64>) -> Option<StreamCmd> needs { std.tasks.Tasks } {
+    while stop.load(std.sync.Ordering.Acquire) == 0u64 {
+        match cmds.try_recv() {
+            .Ok(cmd) => return .Some(cmd.clone()),
+            .Err(.Empty) => nap(20u64, stop),
+            .Err(.Closed) => return .None,
+        }
+    }
+    .None
+}
+
+/// Reads one chunk from a poll-ready socket into `buf`, shipping it as a
+/// `Bytes` event. Returns `false` at EOF or on error.
+fn stream_chunk(fd: std.os.Fd, id: str, tx: std.sync.Channel<DaemonEvent>, waker: terminal.Waker, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net, terminal.TermWakeSys } {
+    buf.clear()
+    let n: u64 = try {
+        std.sys.Net.recv(fd, mut buf)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if n == 0u64 {
+        return false
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    out.push_bytes(buf.view_of())
+    let _ = tx.send(DaemonEvent.Bytes { id: id.clone(), bytes: out })
+    let _ = waker.wake()
+    true
+}
+
+/// Emits one decoded log-stream line as stage bytes.
+fn emit_log_line(line: str, id: str, tx: std.sync.Channel<DaemonEvent>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    let parsed: bgrun.proto.LogLine = try {
+        std.json.decode<bgrun.proto.LogLine>(line)?
+    } catch {
+        std.json.Bad { .. } => return,
+    }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(parsed.content.len() + 2u64)
+    bytes.push_bytes(parsed.content)
+    bytes.push_bytes("\r\n")
+    let _ = tx.send(DaemonEvent.Bytes { id: id.clone(), bytes })
+    let _ = waker.wake()
+}
+
+/// Reads and forwards one NDJSON line of the log stream.
+fn stream_log_line(fd: std.os.Fd, mut reader: LineReader, id: str, tx: std.sync.Channel<DaemonEvent>, waker: terminal.Waker) -> bool needs { std.sys.Net, terminal.TermWakeSys } {
+    let maybe: Option<str> = try {
+        reader.next(fd)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let line: str = match maybe {
+        .Some(line) => line,
+        .None => return false,
+    }
+    emit_log_line(line, id, tx, waker)
+    true
+}
+
+/// Sends the stream request and consumes its ack. Returns `false` when the
+/// daemon refused the stream.
+fn open_stream_ack(fd: std.os.Fd, id: str, kind: StreamKind, counter: u64, now: u64) -> (bool, LineReader) needs { std.sys.Net } {
+    let reader: LineReader = LineReader.new()
+    let req_id: str = request_id("stream", counter, now)
+    let command: bgrun.proto.Command = match kind {
+        .Pty => bgrun.proto.Command.Attach { id: id.clone(), replay: true },
+        .Logs => bgrun.proto.Command.StreamLogs { id: id.clone(), cursor: .Some(0u64), level: .None, filter_regex: .None },
+    }
+    let request: str = bgrun.proto.encode_request(bgrun.proto.Request.new(req_id, command))
+    try {
+        send_line(fd, request)?
+    } catch {
+        std.sys.IoError { .. } => return (false, reader),
+    }
+    let ack: Option<str> = try {
+        match kind {
+            .Pty => read_line_exact(fd)?,
+            .Logs => reader.next(fd)?,
+        }
+    } catch {
+        std.sys.IoError { .. } => return (false, reader),
+    }
+    let line: str = match ack {
+        .Some(line) => line,
+        .None => return (false, reader),
+    }
+    let ok: bool = try {
+        let response: bgrun.proto.Response<std.json.Value> = bgrun.proto.decode_response(line)?
+        response.ok
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    (ok, reader)
+}
+
+/// Owns the viewport stream: one connection at a time, retargeted by
+/// `StreamCmd`, cancelled by `stop`.
+pub fn stream_supervisor(
+    socket: str,
+    cmds: std.sync.Channel<StreamCmd>,
+    tx: std.sync.Channel<DaemonEvent>,
+    waker: terminal.Waker,
+    stop: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.tasks.Tasks, terminal.TermWakeSys } {
+    let counter: u64 = 0u64
+    let pending: Option<StreamCmd> = Option.None
+    while stop.load(std.sync.Ordering.Acquire) == 0u64 {
+        let first: Option<StreamCmd> = std.mem.take(mut pending)
+        let cmd: StreamCmd = match first {
+            .Some(c) => c,
+            .None => match next_stream_cmd(cmds, stop) {
+                .Some(c) => c,
+                .None => break,
+            },
+        }
+        let (id, kind): (str, StreamKind) = match cmd {
+            .Stop => continue,
+            .Start { id, kind } => (id, kind),
+        }
+        let maybe_fd: Option<std.os.Fd> = try {
+            .Some(std.sys.Unix.connect(socket)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let fd: std.os.Fd = match maybe_fd {
+            .Some(fd) => fd,
+            .None => {
+                let _ = tx.send(DaemonEvent.Error("stream: cannot reach daemon"))
+                let _ = waker.wake()
+                continue
+            },
+        }
+        counter += 1u64
+        let (ok, reader): (bool, LineReader) = open_stream_ack(fd, id, kind, counter, counter)
+        if !ok {
+            let _ = tx.send(DaemonEvent.Error("stream: attach refused"))
+            let _ = waker.wake()
+        } else {
+            let next: Option<StreamCmd> = serve_stream(fd, id, kind, tx, cmds, stop, move reader, waker)
+            if next is .None {
+                let _ = tx.send(DaemonEvent.StreamClosed { id: id.clone() })
+                let _ = waker.wake()
+            }
+            pending = next
+        }
+        let _ = close_fd(move fd)
+    }
+}
+
+/// Serves one stream connection until it ends, `stop` is set, or a new
+/// `StreamCmd` arrives (returned so the supervisor can retarget at once).
+/// `reader` carries the ack's leftover bytes into the log stream.
+fn serve_stream(
+    fd: std.os.Fd,
+    id: str,
+    kind: StreamKind,
+    tx: std.sync.Channel<DaemonEvent>,
+    cmds: std.sync.Channel<StreamCmd>,
+    stop: std.sync.Atomic<u64>,
+    move reader: LineReader,
+    waker: terminal.Waker,
+) -> Option<StreamCmd> needs { std.sys.Net, std.sys.Poll, terminal.TermWakeSys } {
+    let poller: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let registered: bool = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), STREAM_TOKEN, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !registered {
+        let _ = close_poller(mut poller)
+        return .None
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let logs: LineReader = reader
+    let out: Option<StreamCmd> = Option.None
+    loop {
+        if stop.load(std.sync.Ordering.Acquire) != 0u64 {
+            break
+        }
+        match cmds.try_recv() {
+            .Ok(cmd) => {
+                out = .Some(cmd.clone())
+                break
+            },
+            .Err(.Empty) => (),
+            .Err(.Closed) => break,
+        }
+        // The StreamLogs ack read may have buffered replayed lines after the
+        // newline; drain those before polling the socket for more.
+        if kind is .Logs {
+            loop {
+                match logs.take_line() {
+                    .Some(line) => emit_log_line(line, id, tx, waker),
+                    .None => break,
+                }
+            }
+        }
+        events.clear()
+        let ready: u64 = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(STREAM_WAIT_NS))?
+        } catch {
+            std.sys.IoError { .. } => break,
+        }
+        if ready == 0u64 {
+            continue
+        }
+        let alive: bool = match kind {
+            .Pty => stream_chunk(fd, id, tx, waker, mut buf),
+            .Logs => stream_log_line(fd, mut logs, id, tx, waker),
+        }
+        if !alive {
+            break
+        }
+    }
+    let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+    let _ = close_poller(mut poller)
+    out
+}

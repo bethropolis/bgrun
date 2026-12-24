@@ -295,3 +295,62 @@ test "osc 11 background reply reaches the app through the runtime" {
     assert action is .Redraw
     assert a.terminal_light
 }
+
+test "poll delta only queues changed inputs" {
+    let sent: PollCtl = PollCtl {}
+    let none: Vec<PollCmd> = poll_delta(mut sent, .None, .None, 1000u64)
+    assert none.len() == 0u64
+    let ws: Vec<PollCmd> = poll_delta(mut sent, .Some("api"), .None, 1000u64)
+    assert ws.len() == 1u64
+    match ws[0].clone() {
+        .Workspace(value) => match value {
+            .Some(name) => assert name == "api",
+            .None => assert false,
+        },
+        _ => assert false,
+    }
+    let both: Vec<PollCmd> = poll_delta(mut sent, .Some("api"), .Some("job-1"), 250u64)
+    assert both.len() == 2u64
+    match both[0].clone() {
+        .Selected(value) => match value {
+            .Some(id) => assert id == "job-1",
+            .None => assert false,
+        },
+        _ => assert false,
+    }
+    match both[1].clone() {
+        .PollMs(ms) => assert ms == 250u64,
+        _ => assert false,
+    }
+    let same: Vec<PollCmd> = poll_delta(mut sent, .Some("api"), .Some("job-1"), 250u64)
+    assert same.len() == 0u64
+}
+
+test "typed response decode preserves daemon and shape errors" {
+    let ok: Vec<str> = decode_data<Vec<str>>("{\"id\":\"r\",\"ok\":true,\"data\":[\"a\",\"b\"],\"error\":null}")?
+    assert ok.len() == 2u64
+    let daemon_msg: bool = try {
+        let _: Vec<str> = decode_data<Vec<str>>("{\"id\":\"r\",\"ok\":false,\"data\":null,\"error\":\"boom\"}")?
+        false
+    } catch {
+        RpcError.Daemon { message } => message == "boom",
+        _ => ?,
+    }
+    assert daemon_msg
+    let shape_msg: bool = try {
+        let _: Vec<str> = decode_data<Vec<str>>("{\"id\":\"r\",\"ok\":true,\"data\":{\"x\":1},\"error\":null}")?
+        false
+    } catch {
+        RpcError.Decode { message } => message == "unexpected data shape",
+        _ => ?,
+    }
+    assert shape_msg
+    let envelope_msg: bool = try {
+        let _: Vec<str> = decode_data<Vec<str>>("not json")?
+        false
+    } catch {
+        RpcError.Decode { message } => message == "not a response envelope",
+        _ => ?,
+    }
+    assert envelope_msg
+}

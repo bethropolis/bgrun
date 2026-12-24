@@ -1,0 +1,161 @@
+namespace bgrun.tui
+
+// ── the embedded terminal ───────────────────────────────────────────────────
+
+/// A `vt.Terminal` with a reusable `vt.Snapshot`: feed PTY or log bytes,
+/// resize with the pane, and paint the snapshot.
+pub struct VtPane {
+    pub term: vt.Terminal,
+    pub snap: vt.Snapshot,
+    pub rows: u64,
+    pub cols: u64,
+}
+
+/// An empty terminal of `rows` x `cols`.
+pub fn VtPane.new(rows: u64, cols: u64) -> VtPane {
+    VtPane { term: vt.Terminal.new(rows, cols), snap: vt.Snapshot.empty(), rows, cols }
+}
+
+/// Resize is a no-op when the cell size did not change; `vt` reflows the
+/// primary screen.
+pub fn VtPane.resize(mut p: VtPane, rows: u64, cols: u64) {
+    if rows == p.rows && cols == p.cols {
+        return
+    }
+    p.rows = rows
+    p.cols = cols
+    p.term.resize(rows, cols)
+}
+
+/// Feeds terminal bytes into the emulator.
+pub fn VtPane.feed(mut p: VtPane, bytes: [u8]) {
+    p.term.feed(bytes)
+}
+
+/// Refreshes the snapshot after feeding; clears dirty bits once consumed.
+pub fn VtPane.snap(mut p: VtPane) {
+    p.term.snapshot_into(mut p.snap)
+    p.term.clear_dirty()
+}
+
+/// The cursor shape the stage asks the host to draw.
+pub fn VtPane.cursor_shape(p: VtPane) -> terminal.CursorShape {
+    match p.snap.cursor {
+        .Visible { shape, blink, .. } => match shape {
+            .Block => if blink { terminal.CursorShape.BlockBlink } else { terminal.CursorShape.Block },
+            .Bar => if blink { terminal.CursorShape.BarBlink } else { terminal.CursorShape.Bar },
+            .Underline => if blink { terminal.CursorShape.UnderlineBlink } else { terminal.CursorShape.Underline },
+        },
+        _ => terminal.CursorShape.Default,
+    }
+}
+
+// ── vt -> terminal style conversion ─────────────────────────────────────────
+
+/// `vt.Color` is the emulator's unpacked colour: default, 256-colour index,
+/// or sRGB. A 16-colour index reaches the host as an ANSI slot so a theme can
+/// restyle it; 16.. stays a palette slot.
+pub fn term_color(c: vt.Color) -> terminal.Color {
+    match c {
+        .Default => terminal.Color.Default,
+        .Indexed(i) => if i < 16u8 { terminal.ansi(i) } else { terminal.palette(i) },
+        .Rgb { r, g, b } => terminal.rgb(r, g, b),
+    }
+}
+
+/// Attribute bits are shared `ui.tokens.ATTR_*` bits; underline lives outside
+/// `vt.Style.attrs`, so it is folded back in here (curly keeps its own bit).
+pub fn term_attr(s: vt.Style) -> terminal.Attr {
+    let u: u16 = match s.underline {
+        .None => 0u16,
+        .Curly => terminal.ATTR_UNDERCURL.bits,
+        _ => terminal.ATTR_UNDERLINE.bits,
+    }
+    terminal.Attr { bits: s.attrs | u }
+}
+
+/// One `vt.Style` as a `terminal.Style`, with default fg/bg replaced by the
+/// canvas base.
+pub fn term_style(s: vt.Style, base: terminal.Style) -> terminal.Style {
+    terminal.Style { fg: term_color_fg(s, base), bg: term_color_bg(s, base), attr: term_attr(s) }
+}
+
+/// Foreground of `s`, falling back to the base.
+pub fn term_color_fg(s: vt.Style, base: terminal.Style) -> terminal.Color {
+    match s.fg() {
+        .Default => base.fg,
+        other => term_color(other),
+    }
+}
+
+/// Background of `s`, falling back to the base.
+pub fn term_color_bg(s: vt.Style, base: terminal.Style) -> terminal.Color {
+    match s.bg() {
+        .Default => base.bg,
+        other => term_color(other),
+    }
+}
+
+/// Paints `snap` into `at` on `g` and positions the grid cursor from the
+/// snapshot when `show_cursor` is set.
+///
+/// Order matters: the rect is cleared with `base`, merged background spans
+/// paint next (they cover columns whose cells carry no text), then text runs
+/// go on top. Runs that are `ATTR_HIDDEN` paint blanks in their background
+/// colour rather than their text. Clipping is done here with the rect width so
+/// a snapshot larger than the pane cannot bleed out.
+pub fn paint_snapshot(mut g: terminal.Grid, snap: vt.Snapshot, at: ui.tokens.Area, base: terminal.Style, show_cursor: bool) {
+    if at.w == 0u16 || at.h == 0u16 {
+        return
+    }
+    let x0: u64 = at.x.to_u64()
+    let y0: u64 = at.y.to_u64()
+    let maxw: u64 = at.w.to_u64()
+    let maxh: u64 = at.h.to_u64()
+    terminal.clear_rect(mut g, terminal.rect(x0, y0, maxw, maxh), base)
+    let rows: u64 = snap.rows.len()
+    for r in 0..rows {
+        if r >= maxh {
+            break
+        }
+        let row: vt.RowSnapshot = snap.rows[r]
+        let y: u64 = y0 + r
+        for span in row.bg_spans {
+            let s0: u64 = span.start_col
+            if s0 >= maxw {
+                continue
+            }
+            let e0: u64 = if span.end_col > maxw { maxw } else { span.end_col }
+            if e0 <= s0 {
+                continue
+            }
+            let st: terminal.Style = terminal.Style { fg: base.fg, bg: term_color(span.color), attr: terminal.ATTR_NONE }
+            terminal.clear_rect(mut g, terminal.rect(x0 + s0, y, e0 - s0, 1u64), st)
+        }
+        for run in row.runs {
+            let s0: u64 = run.start_col
+            if s0 >= maxw {
+                continue
+            }
+            let room: u64 = maxw - s0
+            let st: terminal.Style = term_style(run.style, base)
+            if run.style.has_attr(vt.ATTR_HIDDEN) {
+                let e0: u64 = if run.end_col > maxw { maxw } else { run.end_col }
+                if e0 > s0 {
+                    let visible_attr: terminal.Attr = terminal.attr_without(st.attr, terminal.Attr { bits: vt.ATTR_HIDDEN })
+                    terminal.clear_rect(mut g, terminal.rect(x0 + s0, y, e0 - s0, 1u64), terminal.Style { fg: st.fg, bg: st.bg, attr: visible_attr })
+                }
+            } else {
+                let _ = terminal.put_str_clipped(mut g, x0 + s0, y, room, run.text, st)
+            }
+        }
+    }
+    if show_cursor {
+        match snap.cursor {
+            .Visible { row, col, .. } => if row < maxh && col < maxw {
+                terminal.set_cursor(mut g, x0 + col, y0 + row, true)
+            },
+            _ => (),
+        }
+    }
+}

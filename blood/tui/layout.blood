@@ -1,0 +1,114 @@
+namespace bgrun.tui
+
+// ── layout ──────────────────────────────────────────────────────────────────
+
+/// The rectangles of one frame, all derived from the terminal size and the
+/// settings. Empty areas are zero-sized.
+@derive(std.Eq)
+pub struct Layout {
+    pub outer: ui.tokens.Area,
+    pub body: ui.tokens.Area,
+    pub footer: ui.tokens.Area,
+    pub rail: ui.tokens.Area,
+    pub rail_inner: ui.tokens.Area,
+    pub rail_list: ui.tokens.Area,
+    pub rail_summary: ui.tokens.Area,
+    pub stage: ui.tokens.Area,
+    pub stage_inner: ui.tokens.Area,
+    pub stage_header: ui.tokens.Area,
+    pub stage_pty: ui.tokens.Area,
+    pub has_rail: bool,
+}
+
+/// `n` as u16, saturating.
+pub fn sat_u16(n: u64) -> u16 {
+    if n > 65535u64 {
+        65535u16
+    } else {
+        n.to_u16()
+    }
+}
+
+/// The smaller of two u64s.
+pub fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// The larger of two u64s.
+pub fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// `total - part`, or zero.
+pub fn sub_u64(total: u64, part: u64) -> u64 {
+    if total > part { total - part } else { 0u64 }
+}
+
+/// Computes every zone for a `cols` x `rows` terminal.
+pub fn layout(cols: u16, rows: u16, show_rail: bool, sidebar: u16, chrome: ChromeStyle) -> Layout {
+    let w: u64 = cols.to_u64()
+    let h: u64 = rows.to_u64()
+    let outer: ui.tokens.Area = if w >= 80u64 && h >= 24u64 {
+        terminal.rect(1u64, 1u64, w - 2u64, h - 2u64)
+    } else {
+        terminal.rect(0u64, 0u64, w, h)
+    };
+    let ow: u64 = outer.w.to_u64()
+    let oh: u64 = outer.h.to_u64()
+    let gap: u64 = if oh >= 16u64 { 1u64 } else { 0u64 }
+    let body_h: u64 = sub_u64(oh, 1u64 + gap)
+    let body: ui.tokens.Area = terminal.rect(outer.x.to_u64(), outer.y.to_u64(), ow, body_h)
+    let footer: ui.tokens.Area = terminal.rect(outer.x.to_u64(), outer.y.to_u64() + body_h + gap, ow, 1u64)
+    let has_rail: bool = show_rail && body.w.to_u64() >= 68u64
+    let rail_w: u64 = max_u64(1u64, sidebar.to_u64())
+    let rail: ui.tokens.Area = if has_rail {
+        terminal.rect(body.x.to_u64(), body.y.to_u64(), rail_w, body_h)
+    } else {
+        ui.tokens.Area.zero()
+    };
+    let stage_x: u64 = if has_rail { body.x.to_u64() + rail_w + 1u64 } else { body.x.to_u64() }
+    let stage_w: u64 = if has_rail { sub_u64(body.w.to_u64(), rail_w + 1u64) } else { body.w.to_u64() }
+    let stage: ui.tokens.Area = terminal.rect(stage_x, body.y.to_u64(), stage_w, body_h);
+
+    // Rail interior: border + padding, per chrome.
+    let rail_inner: ui.tokens.Area = if !has_rail {
+        ui.tokens.Area.zero()
+    } else {
+        match chrome {
+            .Rounded => terminal.rect(rail.x.to_u64() + 2u64, rail.y.to_u64() + 2u64, sub_u64(rail_w, 4u64), sub_u64(body_h, 3u64)),
+            .Minimal => terminal.rect(rail.x.to_u64() + 1u64, rail.y.to_u64() + 1u64, sub_u64(rail_w, 4u64), sub_u64(body_h, 1u64)),
+            .Borderless => terminal.rect(rail.x.to_u64() + 1u64, rail.y.to_u64() + 1u64, sub_u64(rail_w, 2u64), sub_u64(body_h, 1u64)),
+        }
+    };
+    let ri_h: u64 = rail_inner.h.to_u64()
+    let summary_h: u64 = min_u64(2u64, ri_h)
+    let list_h: u64 = sub_u64(ri_h, summary_h)
+    let rail_list: ui.tokens.Area = terminal.rect(rail_inner.x.to_u64(), rail_inner.y.to_u64(), rail_inner.w.to_u64(), list_h)
+    let rail_summary: ui.tokens.Area = terminal.rect(rail_inner.x.to_u64(), rail_inner.y.to_u64() + list_h, rail_inner.w.to_u64(), summary_h)
+
+    // Stage interior: border + padding, per chrome.
+    let stage_inner: ui.tokens.Area = match chrome {
+        .Rounded => terminal.rect(stage.x.to_u64() + 3u64, stage.y.to_u64() + 2u64, sub_u64(stage_w, 5u64), sub_u64(body_h, 3u64)),
+        .Minimal => terminal.rect(stage.x.to_u64() + 2u64, stage.y.to_u64() + 1u64, sub_u64(stage_w, 3u64), sub_u64(body_h, 1u64)),
+        .Borderless => terminal.rect(stage.x.to_u64() + 2u64, stage.y.to_u64() + 1u64, sub_u64(stage_w, 4u64), sub_u64(body_h, 2u64)),
+    };
+    let si_h: u64 = stage_inner.h.to_u64()
+    let header_h: u64 = min_u64(2u64, si_h)
+    let header: ui.tokens.Area = terminal.rect(stage_inner.x.to_u64(), stage_inner.y.to_u64(), stage_inner.w.to_u64(), header_h)
+    let stage_pty: ui.tokens.Area = terminal.rect(stage_inner.x.to_u64(), stage_inner.y.to_u64() + header_h, stage_inner.w.to_u64(), sub_u64(si_h, header_h))
+
+    Layout {
+        outer,
+        body,
+        footer,
+        rail,
+        rail_inner,
+        rail_list,
+        rail_summary,
+        stage,
+        stage_inner,
+        stage_header: header,
+        stage_pty,
+        has_rail,
+    }
+}

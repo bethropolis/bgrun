@@ -73,8 +73,13 @@ pub fn run(options: RunOptions) -> u8 needs {
     let buf: [u8; 4096] = [0u8; 4096]
     let events: Vec<terminal.Event> = Vec.with_capacity<terminal.Event>(64)
     let code: u8 = 0u8
-    let _ = poll_tx.send(PollCmd.Workspace(app.workspace_filter.clone()))
-    let _ = poll_tx.send(PollCmd.PollMs(app.settings.poll_ms))
+    let poll_sent: PollCtl = PollCtl {
+        workspace: app.workspace_filter.clone(),
+        selected: Option.None,
+        poll_ms: app.settings.poll_ms,
+    }
+    let _ = poll_tx.send(PollCmd.Workspace(poll_sent.workspace.clone()))
+    let _ = poll_tx.send(PollCmd.PollMs(poll_sent.poll_ms))
     let last_theme: ThemeKind = app.settings.theme
     let last_light: bool = app.terminal_light
     scope {
@@ -100,9 +105,15 @@ pub fn run(options: RunOptions) -> u8 needs {
                     .Err(_) => break,
                 }
             }
-            let _ = poll_tx.send(PollCmd.Workspace(app.workspace_filter.clone()))
-            let _ = poll_tx.send(PollCmd.Selected(App.selected_id(app)))
-            let _ = poll_tx.send(PollCmd.PollMs(app.settings.poll_ms))
+            let poll_changes: Vec<PollCmd> = poll_delta(
+                mut poll_sent,
+                app.workspace_filter,
+                app.selected,
+                app.settings.poll_ms,
+            )
+            for cmd in move poll_changes {
+                let _ = poll_tx.send(move cmd)
+            }
             app.expire_toast(host.now())
             if app.should_quit {
                 break
