@@ -1,0 +1,293 @@
+namespace bgrun.proto
+
+/// A record of a job returned to the client.
+///
+/// Includes the full `RunArgs` fields for meta.json persistence across
+/// daemon restarts. Optional fields are omitted when absent (as in Rust);
+/// `sandbox`/`pty` are always written as booleans, and `env` is omitted when
+/// empty (Rust skips empty maps; readers default it to `{}`).
+@derive(std.Json, std.Eq)
+pub struct JobRecord {
+    pub id: str,
+    pub name: Option<str> = Option.None,
+    pub workspace: Option<str> = Option.None,
+    pub cmd: Vec<str>,
+    pub pid: Option<u32> = Option.None,
+    pub state: JobState,
+    pub started_at: str,
+    @std.Json(omit_empty)
+    pub readiness: Option<ReadinessStrategy> = Option.None,
+    @std.Json(omit_empty)
+    pub restart: Option<RestartPolicy> = Option.None,
+    @std.Json(omit_empty)
+    pub max_retries: Option<u32> = Option.None,
+    @std.Json(omit_empty)
+    pub log_max_size: Option<u64> = Option.None,
+    @std.Json(omit_empty)
+    pub log_keep: Option<u32> = Option.None,
+    @std.Json(omit_empty)
+    pub memory_max: Option<u64> = Option.None,
+    @std.Json(omit_empty)
+    pub cpu_quota: Option<u32> = Option.None,
+    @std.Json(omit_empty)
+    pub pids_max: Option<u32> = Option.None,
+    pub sandbox: bool = false,
+    pub pty: bool = false,
+    @std.Json(omit_empty)
+    pub max_runtime_ms: Option<u64> = Option.None,
+    @std.Json(omit_empty)
+    pub env: std.Map<str, str> = std.Map.new(),
+    @std.Json(omit_empty)
+    pub max_rss_mb: Option<u64> = Option.None,
+    @std.Json(omit_empty)
+    pub cwd: Option<str> = Option.None,
+    @std.Json(omit_empty)
+    pub allocated_port: Option<u16> = Option.None,
+    @std.Json(omit_empty)
+    pub health_check: Option<ReadinessStrategy> = Option.None,
+    @std.Json(omit_empty)
+    pub health_interval_secs: Option<u64> = Option.None,
+    @std.Json(omit_empty)
+    pub health_threshold: Option<u32> = Option.None,
+}
+
+/// The spawn arguments stored in `record`, mirroring the daemon's
+/// `run_args_from_job`: `after`, PTY dimensions and port allocation are not
+/// persisted, so they reset to their defaults.
+pub fn JobRecord.to_run_args(move record: JobRecord) -> RunArgs {
+    RunArgs {
+        cmd: record.cmd,
+        name: record.name,
+        workspace: record.workspace,
+        readiness: record.readiness,
+        restart: record.restart,
+        max_retries: record.max_retries,
+        log_max_size: record.log_max_size,
+        log_keep: record.log_keep,
+        memory_max: record.memory_max,
+        cpu_quota: record.cpu_quota,
+        pids_max: record.pids_max,
+        sandbox: record.sandbox,
+        pty: record.pty,
+        max_runtime_ms: record.max_runtime_ms,
+        env: record.env,
+        max_rss_mb: record.max_rss_mb,
+        cwd: record.cwd,
+        health_check: record.health_check,
+        health_interval_secs: record.health_interval_secs,
+        health_threshold: record.health_threshold,
+    }
+}
+
+/// Builds the record persisted for a job spawned from `args`.
+pub fn JobRecord.from_run_args(move id: str, move state: JobState, move started_at: str, move args: RunArgs) -> JobRecord {
+    JobRecord {
+        id,
+        name: args.name,
+        workspace: args.workspace,
+        cmd: args.cmd,
+        state,
+        started_at,
+        readiness: args.readiness,
+        restart: args.restart,
+        max_retries: args.max_retries,
+        log_max_size: args.log_max_size,
+        log_keep: args.log_keep,
+        memory_max: args.memory_max,
+        cpu_quota: args.cpu_quota,
+        pids_max: args.pids_max,
+        sandbox: args.sandbox,
+        pty: args.pty,
+        max_runtime_ms: args.max_runtime_ms,
+        env: args.env,
+        max_rss_mb: args.max_rss_mb,
+        cwd: args.cwd,
+        health_check: args.health_check,
+        health_interval_secs: args.health_interval_secs,
+        health_threshold: args.health_threshold,
+    }
+}
+
+/// Same as `JobRecord.from_run_args`, as a method on the arguments.
+pub fn RunArgs.to_record(move args: RunArgs, move id: str, move state: JobState, move started_at: str) -> JobRecord {
+    JobRecord.from_run_args(id, state, started_at, move args)
+}
+
+/// The current status of a job.
+@derive(std.Json, std.Eq)
+pub struct JobStatus {
+    pub state: JobState,
+    pub exit_code: Option<i64> = Option.None,
+    pub ready_at: Option<str> = Option.None,
+    pub restart_count: u32,
+    pub last_diff_cursor: u64 = 0,
+    pub last_diff_lines: u64 = 0,
+    pub consecutive_failures: u32 = 0,
+}
+
+/// A single log line.
+@derive(std.Json, std.Eq)
+pub struct LogLine {
+    pub line_number: u64,
+    pub content: str,
+    pub timestamp: Option<str> = Option.None,
+}
+
+/// Result of a wait command.
+@derive(std.Json, std.Eq)
+pub struct WaitResult {
+    pub ready: bool,
+    pub elapsed_ms: u64,
+    pub exit_code: Option<i64> = Option.None,
+    pub state: Option<str> = Option.None,
+}
+
+/// Digest summary of a job's log.
+@derive(std.Json, std.Eq)
+pub struct LogDigest {
+    pub total_lines: u64,
+    pub errors: u64,
+    pub warnings: u64,
+    pub last_error: Option<str> = Option.None,
+    pub last_error_line: Option<u64> = Option.None,
+}
+
+/// Resource stats for a running process.
+@derive(std.Json, std.Eq, Copy)
+pub struct ResourceStats {
+    pub cpu_pct: f32,
+    pub rss_mb: u64,
+    pub uptime_secs: u64,
+}
+
+// --- command-specific result payloads --------------------------------------
+
+/// Data of a successful Kill: the job ids that were killed.
+@derive(std.Json, std.Eq)
+pub struct KillResult {
+    pub killed: Vec<str>,
+}
+
+/// Data of a successful Stop: the job ids that were stopped.
+@derive(std.Json, std.Eq)
+pub struct StopResult {
+    pub stopped: Vec<str>,
+}
+
+/// Data of a Tail read (or a cursor-based follow read). `cursor` is present
+/// only in follow mode and cursor mode.
+@derive(std.Json, std.Eq)
+pub struct TailResult {
+    pub lines: Vec<LogLine>,
+    @std.Json(omit_empty)
+    pub cursor: Option<u64> = Option.None,
+}
+
+/// Data of a digest Tail that also asked for lines.
+@derive(std.Json, std.Eq)
+pub struct TailDigestResult {
+    pub digest: LogDigest,
+    pub lines: Vec<LogLine>,
+}
+
+/// Data of a Diff read: the new lines and the byte cursor to resume from.
+@derive(std.Json, std.Eq)
+pub struct DiffResult {
+    pub lines: Vec<LogLine>,
+    pub cursor: u64,
+}
+
+/// Data of an Expect: whether the pattern matched, and where.
+@derive(std.Json, std.Eq)
+pub struct ExpectResult {
+    pub matched: bool,
+    pub line_number: Option<u64> = Option.None,
+    pub content: Option<str> = Option.None,
+}
+
+/// Data of a successful Send.
+@derive(std.Json, std.Eq, Copy)
+pub struct SendResult {
+    pub ok: bool,
+}
+
+/// Data of a successful ResizePty.
+@derive(std.Json, std.Eq, Copy)
+pub struct ResizeResult {
+    pub resized: bool,
+}
+
+/// Data of a Clean: how many terminal-state jobs were removed.
+@derive(std.Json, std.Eq, Copy)
+pub struct CleanResult {
+    pub removed: u64,
+}
+
+/// Data of a successful Export.
+@derive(std.Json, std.Eq)
+pub struct ExportResult {
+    pub path: str,
+    pub lines: u64,
+}
+
+// --- response envelope ------------------------------------------------------
+
+/// Response envelope for all daemon replies:
+///
+///     {"id":"req","ok":true,"data":...,"error":null}
+///     {"id":"req","ok":false,"data":null,"error":"msg"}
+@derive(std.Json, std.Eq)
+pub struct Response<T> {
+    pub id: str,
+    pub ok: bool,
+    pub data: Option<T> = Option.None,
+    pub error: Option<str> = Option.None,
+}
+
+/// A successful response carrying `data`.
+pub fn response_ok<T>(move id: str, move data: T) -> Response<T> {
+    Response { id, ok: true, data: .Some(data), error: .None }
+}
+
+/// A failed response carrying `message` and no data.
+pub fn response_error<T>(move id: str, move message: str) -> Response<T> {
+    Response { id, ok: false, data: .None, error: .Some(message) }
+}
+
+/// Encodes a successful response with typed data.
+pub fn encode_ok<T: std.Json>(move id: str, move data: T) -> str {
+    std.json.encode(response_ok(id, data))
+}
+
+/// Encodes a failed response.
+pub fn encode_error(move id: str, move message: str) -> str {
+    let response: Response<std.json.Value> = response_error(id, message)
+    std.json.encode(response)
+}
+
+/// Decodes any response envelope, leaving `data` dynamic.
+pub fn decode_response(text: str) -> Response<std.json.Value> fails { std.json.Bad } {
+    std.json.decode<Response<std.json.Value>>(text)?
+}
+
+/// Decodes a response and returns its data, failing `Bad` when it has none.
+pub fn decode_ok<T: std.Json>(text: str) -> T fails { std.json.Bad } {
+    let response: Response<T> = std.json.decode<Response<T>>(text)?
+    match response.data {
+        .Some(data) => data,
+        .None => fail std.json.Bad {
+            at: 0,
+            field: .Some("data"),
+            expected: "successful response data",
+            found: .Null,
+        },
+    }
+}
+
+pub fn Response.encode<T: std.Json>(response: Response<T>) -> str {
+    std.json.encode(response)
+}
+
+pub fn Response.decode<T: std.Json>(text: str) -> Response<T> fails { std.json.Bad } {
+    std.json.decode<Response<T>>(text)?
+}

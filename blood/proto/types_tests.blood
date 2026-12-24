@@ -1,0 +1,194 @@
+namespace bgrun.proto
+
+test "job state encodes lowercase" {
+    assert std.json.encode(JobState.Starting) == "\"starting\""
+    assert std.json.encode(JobState.Running) == "\"running\""
+    assert std.json.encode(JobState.Ready) == "\"ready\""
+    assert std.json.encode(JobState.Exited) == "\"exited\""
+    assert std.json.encode(JobState.Crashed) == "\"crashed\""
+    assert std.json.encode(JobState.Killed) == "\"killed\""
+}
+
+test "job state decodes and round trips" {
+    let states: Vec<JobState> = [
+        JobState.Starting,
+        JobState.Running,
+        JobState.Ready,
+        JobState.Exited,
+        JobState.Crashed,
+        JobState.Killed,
+    ]
+    for state in move states {
+        let text: str = std.json.encode(state)
+        let back: JobState = std.json.decode<JobState>(text)?
+        assert back == state
+    }
+}
+
+test "job state text matches encoding" {
+    let states: Vec<JobState> = [
+        JobState.Starting,
+        JobState.Running,
+        JobState.Ready,
+        JobState.Exited,
+        JobState.Crashed,
+        JobState.Killed,
+    ]
+    for state in move states {
+        assert state.text() == std.json.decode<str>(std.json.encode(state))? 
+    }
+}
+
+test "job state aliveness" {
+    assert JobState.Starting.is_alive()
+    assert JobState.Running.is_alive()
+    assert JobState.Ready.is_alive()
+    assert !JobState.Exited.is_alive()
+    assert !JobState.Crashed.is_alive()
+    assert !JobState.Killed.is_alive()
+}
+
+test "job state rejects unknown variant" {
+    let failed = try {
+        let _: JobState = std.json.decode<JobState>("\"paused\"")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "readiness encodes serde externally tagged shapes" {
+    assert std.json.encode(ReadinessStrategy.LogPattern("sub")) == "{\"LogPattern\":\"sub\"}"
+    assert std.json.encode(ReadinessStrategy.LogPatternRegex("^Hi \\d+$")) == "{\"log_pattern_regex\":\"^Hi \\\\d+$\"}"
+    assert std.json.encode(ReadinessStrategy.HttpPoll("http://localhost:1/health")) == "{\"HttpPoll\":\"http://localhost:1/health\"}"
+    assert std.json.encode(ReadinessStrategy.TcpPort(3000)) == "{\"TcpPort\":3000}"
+    assert std.json.encode(ReadinessStrategy.FileExists("/tmp/ready")) == "{\"FileExists\":\"/tmp/ready\"}"
+}
+
+test "readiness decodes each shape and round trips" {
+    let strategies: Vec<ReadinessStrategy> = [
+        ReadinessStrategy.LogPattern("sub"),
+        ReadinessStrategy.LogPatternRegex("^ready$"),
+        ReadinessStrategy.HttpPoll("http://x/health"),
+        ReadinessStrategy.TcpPort(65535),
+        ReadinessStrategy.FileExists("/tmp/x"),
+    ]
+    for strategy in move strategies {
+        let text: str = std.json.encode(strategy.clone())
+        let back: ReadinessStrategy = std.json.decode<ReadinessStrategy>(text)?
+        assert back == strategy
+    }
+}
+
+test "readiness tags and probe classification" {
+    assert ReadinessStrategy.LogPattern("x").tag() == "LogPattern"
+    assert ReadinessStrategy.LogPatternRegex("x").tag() == "log_pattern_regex"
+    assert ReadinessStrategy.HttpPoll("x").tag() == "HttpPoll"
+    assert ReadinessStrategy.TcpPort(1).tag() == "TcpPort"
+    assert ReadinessStrategy.FileExists("x").tag() == "FileExists"
+    assert ReadinessStrategy.HttpPoll("x").is_probe()
+    assert ReadinessStrategy.TcpPort(1).is_probe()
+    assert !ReadinessStrategy.LogPattern("x").is_probe()
+    assert !ReadinessStrategy.LogPatternRegex("x").is_probe()
+    assert !ReadinessStrategy.FileExists("x").is_probe()
+}
+
+test "readiness rejects unknown tag" {
+    let failed = try {
+        let _: ReadinessStrategy = std.json.decode<ReadinessStrategy>("{\"Nope\":\"x\"}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "readiness rejects wrong payload type" {
+    let failed = try {
+        let _: ReadinessStrategy = std.json.decode<ReadinessStrategy>("{\"LogPattern\":7}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "readiness rejects out of range port" {
+    let failed = try {
+        let _: ReadinessStrategy = std.json.decode<ReadinessStrategy>("{\"TcpPort\":70000}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "readiness rejects multi member object" {
+    let failed = try {
+        let _: ReadinessStrategy = std.json.decode<ReadinessStrategy>("{\"TcpPort\":1,\"HttpPoll\":\"x\"}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "readiness rejects bare string" {
+    let failed = try {
+        let _: ReadinessStrategy = std.json.decode<ReadinessStrategy>("\"LogPattern\"")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "restart policy encodes serde shapes" {
+    assert std.json.encode(RestartPolicy.Never) == "\"Never\""
+    assert std.json.encode(RestartPolicy.OnCrash { backoff_ms: 2000 }) == "{\"OnCrash\":{\"backoff_ms\":2000}}"
+    assert std.json.encode(RestartPolicy.OnFailure { backoff_ms: 1000 }) == "{\"OnFailure\":{\"backoff_ms\":1000}}"
+    assert std.json.encode(RestartPolicy.Always { backoff_ms: 500 }) == "{\"Always\":{\"backoff_ms\":500}}"
+}
+
+test "restart policy decodes and round trips" {
+    let policies: Vec<RestartPolicy> = [
+        RestartPolicy.Never,
+        RestartPolicy.OnCrash { backoff_ms: 2000 },
+        RestartPolicy.OnFailure { backoff_ms: 1000 },
+        RestartPolicy.Always { backoff_ms: 500 },
+    ]
+    for policy in move policies {
+        let text: str = std.json.encode(policy)
+        let back: RestartPolicy = std.json.decode<RestartPolicy>(text)?
+        assert back == policy
+    }
+}
+
+test "restart policy helpers" {
+    assert RestartPolicy.Never.backoff_ms() == .None
+    assert RestartPolicy.Never.restarts() == false
+    assert RestartPolicy.OnCrash { backoff_ms: 2000 }.backoff_ms() == .Some(2000u64)
+    assert RestartPolicy.OnFailure { backoff_ms: 1 }.restarts()
+    assert RestartPolicy.Always { backoff_ms: 1 }.restarts()
+}
+
+test "restart policy rejects unknown variant" {
+    let failed = try {
+        let _: RestartPolicy = std.json.decode<RestartPolicy>("{\"Sometimes\":{}}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "restart policy rejects bad backoff" {
+    let failed = try {
+        let _: RestartPolicy = std.json.decode<RestartPolicy>("{\"OnCrash\":{\"backoff_ms\":-1}}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}

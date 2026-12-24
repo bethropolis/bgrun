@@ -1,0 +1,12 @@
+Package {
+    name: "bgrun.cli"
+    version: "0.8.0"
+    entry: "bgrun.cli.main"
+    deps: [
+        Dep { name: "bgrun.proto" }
+        Dep { name: "bgrun.core" }
+        Dep { name: "bgrun.tui", caps: [.Env], allow_ffi: true }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

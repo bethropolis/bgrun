@@ -1,0 +1,8 @@
+Package {
+    name: "bgrun.core"
+    version: "0.8.0"
+    deps: [
+        Dep { name: "bgrun.proto" }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

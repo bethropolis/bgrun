@@ -1,0 +1,202 @@
+namespace bgrun.proto
+
+test "status command shape" {
+    assert encode_command(Command.Status { id: "job-1" }) == "{\"command\":\"Status\",\"args\":{\"id\":\"job-1\"}}"
+}
+
+test "run command shape has no tuple index" {
+    let text: str = encode_command(Command.Run(RunArgs.new(["echo"])))
+    assert text == "{\"command\":\"Run\",\"args\":{\"cmd\":[\"echo\"],\"name\":null,\"workspace\":null,\"readiness\":null,\"restart\":null,\"sandbox\":false,\"pty\":false,\"max_runtime_ms\":null,\"env\":{}}}"
+    assert !std.text.contains(text, "\"0\":")
+}
+
+test "list command keeps null workspace" {
+    assert encode_command(Command.List { workspace: .None }) == "{\"command\":\"List\",\"args\":{\"workspace\":null}}"
+    assert encode_command(Command.List { workspace: .Some("w") }) == "{\"command\":\"List\",\"args\":{\"workspace\":\"w\"}}"
+}
+
+test "kill command wraps kill args" {
+    assert encode_command(Command.Kill(KillArgs.by_id("j"))) == "{\"command\":\"Kill\",\"args\":{\"id\":\"j\",\"workspace\":null}}"
+}
+
+test "stop and restart commands" {
+    assert encode_command(Command.Stop { id: "j", timeout_ms: 500 }) == "{\"command\":\"Stop\",\"args\":{\"id\":\"j\",\"timeout_ms\":500}}"
+    assert encode_command(Command.Restart { id: "j", timeout_ms: 0 }) == "{\"command\":\"Restart\",\"args\":{\"id\":\"j\",\"timeout_ms\":0}}"
+}
+
+test "tail command wraps tail args" {
+    assert encode_command(Command.Tail(TailArgs.new("j"))) == "{\"command\":\"Tail\",\"args\":{\"id\":\"j\",\"lines\":50,\"digest\":false,\"level\":null,\"strip_ansi\":false,\"follow\":false}}"
+}
+
+test "diff command options" {
+    let none: Command = Command.Diff { id: "j", lines: .None, strip_ansi: false, stream: .None, filter_regex: .None }
+    assert encode_command(none) == "{\"command\":\"Diff\",\"args\":{\"id\":\"j\",\"lines\":null,\"strip_ansi\":false}}"
+    let full: Command = Command.Diff { id: "j", lines: .Some(10), strip_ansi: true, stream: .Some("stdout"), filter_regex: .Some("x") }
+    assert encode_command(full) == "{\"command\":\"Diff\",\"args\":{\"id\":\"j\",\"lines\":10,\"strip_ansi\":true,\"stream\":\"stdout\",\"filter_regex\":\"x\"}}"
+}
+
+test "stream logs omits absent options" {
+    let bare: Command = Command.StreamLogs { id: "j", cursor: .None, level: .None, filter_regex: .None }
+    assert encode_command(bare) == "{\"command\":\"StreamLogs\",\"args\":{\"id\":\"j\"}}"
+    let full: Command = Command.StreamLogs { id: "j", cursor: .Some(9), level: .Some("warn"), filter_regex: .Some("x") }
+    assert encode_command(full) == "{\"command\":\"StreamLogs\",\"args\":{\"id\":\"j\",\"cursor\":9,\"level\":\"warn\",\"filter_regex\":\"x\"}}"
+}
+
+test "attach and resize pty commands" {
+    assert encode_command(Command.Attach { id: "j", replay: false }) == "{\"command\":\"Attach\",\"args\":{\"id\":\"j\",\"replay\":false}}"
+    assert encode_command(Command.ResizePty { id: "j", cols: 80, rows: 24 }) == "{\"command\":\"ResizePty\",\"args\":{\"id\":\"j\",\"cols\":80,\"rows\":24}}"
+}
+
+test "screen and clean commands" {
+    assert encode_command(Command.Screen { id: "j", lines: 5, strip_ansi: true }) == "{\"command\":\"Screen\",\"args\":{\"id\":\"j\",\"lines\":5,\"strip_ansi\":true}}"
+    assert encode_command(Command.Clean { workspace: .None }) == "{\"command\":\"Clean\",\"args\":{\"workspace\":null}}"
+}
+
+test "export command full shape" {
+    let command: Command = Command.Export {
+        id: "j",
+        path: "/tmp/out.log",
+        lines: .Some(100),
+        level: .Some("error"),
+        stream: .Some("stderr"),
+        strip_ansi: true,
+        filter_regex: .Some("boom"),
+        since_ms: .Some(1000),
+    }
+    assert encode_command(command) == "{\"command\":\"Export\",\"args\":{\"id\":\"j\",\"path\":\"/tmp/out.log\",\"lines\":100,\"level\":\"error\",\"stream\":\"stderr\",\"strip_ansi\":true,\"filter_regex\":\"boom\",\"since_ms\":1000}}"
+}
+
+test "every command round trips" {
+    let all: Vec<Command> = [
+        Command.Run(RunArgs.new(["echo", "hi"])),
+        Command.Status { id: "j" },
+        Command.List { workspace: .None },
+        Command.Kill(KillArgs.by_id("j")),
+        Command.Stop { id: "j", timeout_ms: 500 },
+        Command.Restart { id: "j", timeout_ms: 500 },
+        Command.Tail(TailArgs.new("j")),
+        Command.Diff { id: "j", lines: .Some(10), strip_ansi: true, stream: .Some("stdout"), filter_regex: .Some("x") },
+        Command.Wait { id: "j", timeout_ms: 100 },
+        Command.Send { id: "j", data: "hi" },
+        Command.Stats { id: "j" },
+        Command.RunGroup { jobs: [RunArgs.new(["a"]), RunArgs.new(["b"])] },
+        Command.Expect { id: "j", pattern: "ready", is_regex: false, timeout_ms: 1000 },
+        Command.Attach { id: "j", replay: true },
+        Command.ResizePty { id: "j", cols: 80, rows: 24 },
+        Command.Clean { workspace: .Some("w") },
+        Command.StreamLogs { id: "j", cursor: .Some(3), level: .Some("warn"), filter_regex: .Some("x") },
+        Command.Screen { id: "j", lines: 5, strip_ansi: true },
+        Command.Export {
+            id: "j",
+            path: "/tmp/x",
+            lines: .Some(1),
+            level: .Some("error"),
+            stream: .Some("stderr"),
+            strip_ansi: true,
+            filter_regex: .Some("x"),
+            since_ms: .Some(1000),
+        },
+    ]
+    assert all.len() == 19u64
+    for command in move all {
+        let text: str = encode_command(command.clone())
+        let back: Command = decode_command(text)?
+        assert back == command
+    }
+}
+
+test "request shape matches rust" {
+    let request: Request = Request.new("req-1", Command.Status { id: "job-1" })
+    assert encode_request(request) == "{\"id\":\"req-1\",\"command\":\"Status\",\"args\":{\"id\":\"job-1\"}}"
+}
+
+test "request with run command round trips" {
+    let request: Request = Request.new("r", Command.Run(RunArgs.new(["sleep", "1"]).with_name("nap")))
+    let text: str = encode_request(request)
+    assert std.text.contains(text, "\"id\":\"r\"")
+    assert std.text.contains(text, "\"command\":\"Run\"")
+    let back: Request = decode_request(text)?
+    assert back == request
+}
+
+test "request decode ignores extra members" {
+    let request: Request = decode_request("{\"id\":\"r\",\"command\":\"Stats\",\"args\":{\"id\":\"j\"},\"extra\":1}")?
+    assert request.id == "r"
+    assert request.command == Command.Stats { id: "j" }
+}
+
+test "request encode and decode methods" {
+    let request: Request = Request.new("r", Command.Wait { id: "j", timeout_ms: 5 })
+    let back: Request = Request.decode(request.encode())?
+    assert back == request
+}
+
+test "request rejects missing id" {
+    let failed = try {
+        let _: Request = decode_request("{\"command\":\"Status\",\"args\":{\"id\":\"j\"}}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "request rejects non string id" {
+    let failed = try {
+        let _: Request = decode_request("{\"id\":7,\"command\":\"Status\",\"args\":{\"id\":\"j\"}}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "request rejects unknown command" {
+    let failed = try {
+        let _: Request = decode_request("{\"id\":\"r\",\"command\":\"Nope\",\"args\":{}}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "request rejects missing args" {
+    let failed = try {
+        let _: Request = decode_request("{\"id\":\"r\",\"command\":\"Status\"}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "request rejects bad args" {
+    let failed = try {
+        let _: Request = decode_request("{\"id\":\"r\",\"command\":\"Stop\",\"args\":{\"id\":\"j\"}}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "request rejects non object" {
+    let failed = try {
+        let _: Request = decode_request("[]")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "command decode rejects unknown variant" {
+    let failed = try {
+        let _: Command = decode_command("{\"command\":\"Nope\",\"args\":{}}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}

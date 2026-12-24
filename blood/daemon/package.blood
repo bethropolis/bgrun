@@ -1,0 +1,13 @@
+Package {
+    name: "bgrun.daemon"
+    version: "0.8.0"
+    entry: "bgrun.daemon.main"
+    deps: [
+        Dep { name: "bgrun.proto" }
+        Dep { name: "bgrun.core" }
+        Dep { name: "ansi", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

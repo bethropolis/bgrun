@@ -1,0 +1,263 @@
+namespace bgrun.proto
+
+test "job record minimal shape" {
+    let record: JobRecord = JobRecord {
+        id: "j",
+        cmd: ["sleep", "1"],
+        state: JobState.Running,
+        started_at: "2026-01-01T00:00:00Z",
+    }
+    assert std.json.encode(record) == "{\"id\":\"j\",\"name\":null,\"workspace\":null,\"cmd\":[\"sleep\",\"1\"],\"pid\":null,\"state\":\"running\",\"started_at\":\"2026-01-01T00:00:00Z\",\"sandbox\":false,\"pty\":false}"
+}
+
+test "job record full round trip" {
+    let env: std.Map<str, str> = std.Map.new()
+    env.insert("A", "1")
+    let record: JobRecord = JobRecord {
+        id: "j",
+        name: .Some("api"),
+        workspace: .Some("acme"),
+        cmd: ["serve"],
+        pid: .Some(42),
+        state: JobState.Ready,
+        started_at: "t",
+        readiness: .Some(ReadinessStrategy.LogPattern("ready")),
+        restart: .Some(RestartPolicy.Always { backoff_ms: 1 }),
+        max_retries: .Some(2),
+        log_max_size: .Some(100),
+        log_keep: .Some(1),
+        memory_max: .Some(1000),
+        cpu_quota: .Some(50),
+        pids_max: .Some(8),
+        sandbox: true,
+        pty: true,
+        max_runtime_ms: .Some(5000),
+        env: env,
+        max_rss_mb: .Some(64),
+        cwd: .Some("/srv"),
+        allocated_port: .Some(3000),
+        health_check: .Some(ReadinessStrategy.TcpPort(3000)),
+        health_interval_secs: .Some(5),
+        health_threshold: .Some(3),
+    }
+    let back: JobRecord = std.json.decode<JobRecord>(std.json.encode(record))?
+    assert back == record
+}
+
+test "job record decodes omitted optionals" {
+    let record: JobRecord = std.json.decode<JobRecord>("{\"id\":\"j\",\"cmd\":[\"x\"],\"state\":\"exited\",\"started_at\":\"t\"}")?
+    assert record.name == Option.None
+    assert record.pid == Option.None
+    assert record.readiness == Option.None
+    assert record.env.len() == 0u64
+    assert record.sandbox == false
+}
+
+test "job record rejects missing required fields" {
+    let failed = try {
+        let _: JobRecord = std.json.decode<JobRecord>("{\"id\":\"j\",\"cmd\":[\"x\"],\"state\":\"exited\"}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "job record to run args mirrors daemon restart" {
+    let args: RunArgs = RunArgs.new(["x"])
+        .with_name("n")
+        .with_workspace("w")
+        .with_env("A", "1")
+        .with_readiness(ReadinessStrategy.FileExists("/tmp/ok"))
+        .with_restart(RestartPolicy.OnCrash { backoff_ms: 9 })
+        .with_cwd("/tmp")
+    let expected: RunArgs = args.clone()
+    let record: JobRecord = JobRecord.from_run_args("id", JobState.Running, "t", args)
+    assert record.id == "id"
+    assert record.state == JobState.Running
+    let back: RunArgs = record.to_run_args()
+    assert back == expected
+}
+
+test "job record to run args drops unpersisted spawn options" {
+    let args: RunArgs = RunArgs.new(["x"])
+        .with_allocate_port("PORT")
+    let args2: RunArgs = RunArgs { after: .Some("db"), pty_cols: .Some(80), pty_rows: .Some(24), ..args }
+    let record: JobRecord = JobRecord.from_run_args("id", JobState.Starting, "t", args2)
+    assert record.allocated_port == Option.None
+    let back: RunArgs = record.to_run_args()
+    assert back.after == Option.None
+    assert back.pty_cols == Option.None
+    assert back.pty_rows == Option.None
+    assert back.allocate_port == Option.None
+}
+
+test "run args to record method" {
+    let record: JobRecord = RunArgs.new(["y"]).to_record("id2", JobState.Starting, "t2")
+    assert record.id == "id2"
+    assert record.state == JobState.Starting
+    assert record.started_at == "t2"
+    assert record.cmd.len() == 1u64
+}
+
+test "job status shape" {
+    let status: JobStatus = JobStatus {
+        state: JobState.Ready,
+        restart_count: 0,
+    }
+    assert std.json.encode(status) == "{\"state\":\"ready\",\"exit_code\":null,\"ready_at\":null,\"restart_count\":0,\"last_diff_cursor\":0,\"last_diff_lines\":0,\"consecutive_failures\":0}"
+}
+
+test "job status round trip and defaults" {
+    let status: JobStatus = std.json.decode<JobStatus>("{\"state\":\"crashed\",\"exit_code\":1,\"ready_at\":\"t\",\"restart_count\":2}")?
+    assert status.state == JobState.Crashed
+    assert status.exit_code == Option.Some(1i64)
+    assert status.ready_at == Option.Some("t")
+    assert status.restart_count == 2u32
+    assert status.last_diff_cursor == 0u64
+    assert status.last_diff_lines == 0u64
+    assert status.consecutive_failures == 0u32
+    let back: JobStatus = std.json.decode<JobStatus>(std.json.encode(status))?
+    assert back == status
+}
+
+test "job status requires restart count" {
+    let failed = try {
+        let _: JobStatus = std.json.decode<JobStatus>("{\"state\":\"ready\"}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "log line shape and round trip" {
+    let line: LogLine = LogLine { line_number: 7, content: "hello" }
+    assert std.json.encode(line) == "{\"line_number\":7,\"content\":\"hello\",\"timestamp\":null}"
+    let stamped: LogLine = LogLine { line_number: 8, content: "hi", timestamp: .Some("t") }
+    let back: LogLine = std.json.decode<LogLine>(std.json.encode(stamped))?
+    assert back == stamped
+}
+
+test "wait result shape" {
+    let result: WaitResult = WaitResult { ready: true, elapsed_ms: 12, exit_code: .Some(1), state: .Some("exited") }
+    assert std.json.encode(result) == "{\"ready\":true,\"elapsed_ms\":12,\"exit_code\":1,\"state\":\"exited\"}"
+    let back: WaitResult = std.json.decode<WaitResult>(std.json.encode(result))?
+    assert back == result
+}
+
+test "log digest shape" {
+    let digest: LogDigest = LogDigest { total_lines: 3, errors: 1, warnings: 0, last_error: .Some("boom"), last_error_line: .Some(2) }
+    assert std.json.encode(digest) == "{\"total_lines\":3,\"errors\":1,\"warnings\":0,\"last_error\":\"boom\",\"last_error_line\":2}"
+    let empty: LogDigest = LogDigest { total_lines: 0, errors: 0, warnings: 0 }
+    assert std.json.encode(empty) == "{\"total_lines\":0,\"errors\":0,\"warnings\":0,\"last_error\":null,\"last_error_line\":null}"
+}
+
+test "resource stats shape and round trip" {
+    let stats: ResourceStats = ResourceStats { cpu_pct: 12.5, rss_mb: 64, uptime_secs: 9 }
+    assert std.json.encode(stats) == "{\"cpu_pct\":12.5,\"rss_mb\":64,\"uptime_secs\":9}"
+    let back: ResourceStats = std.json.decode<ResourceStats>(std.json.encode(stats))?
+    assert back == stats
+}
+
+test "kill and stop results" {
+    assert std.json.encode(KillResult { killed: ["a", "b"] }) == "{\"killed\":[\"a\",\"b\"]}"
+    assert std.json.encode(StopResult { stopped: ["a"] }) == "{\"stopped\":[\"a\"]}"
+    let empty: KillResult = std.json.decode<KillResult>("{\"killed\":[]}")?
+    assert empty.killed.len() == 0u64
+}
+
+test "tail result omits absent cursor and keeps present one" {
+    let line: LogLine = LogLine { line_number: 1, content: "x" }
+    let plain: TailResult = TailResult { lines: [line] }
+    assert std.json.encode(plain) == "{\"lines\":[{\"line_number\":1,\"content\":\"x\",\"timestamp\":null}]}"
+    let followed: TailResult = TailResult { lines: [], cursor: .Some(5) }
+    assert std.json.encode(followed) == "{\"lines\":[],\"cursor\":5}"
+    let back: TailResult = std.json.decode<TailResult>(std.json.encode(followed))?
+    assert back == followed
+}
+
+test "tail digest result" {
+    let digest: LogDigest = LogDigest { total_lines: 1, errors: 0, warnings: 0 }
+    let result: TailDigestResult = TailDigestResult { digest: digest, lines: [] }
+    assert std.json.encode(result) == "{\"digest\":{\"total_lines\":1,\"errors\":0,\"warnings\":0,\"last_error\":null,\"last_error_line\":null},\"lines\":[]}"
+}
+
+test "diff result" {
+    let result: DiffResult = DiffResult { lines: [], cursor: 42 }
+    assert std.json.encode(result) == "{\"lines\":[],\"cursor\":42}"
+    let back: DiffResult = std.json.decode<DiffResult>(std.json.encode(result))?
+    assert back == result
+}
+
+test "expect result matched and unmatched" {
+    let hit: ExpectResult = ExpectResult { matched: true, line_number: .Some(3), content: .Some("ok") }
+    assert std.json.encode(hit) == "{\"matched\":true,\"line_number\":3,\"content\":\"ok\"}"
+    let miss: ExpectResult = ExpectResult { matched: false }
+    assert std.json.encode(miss) == "{\"matched\":false,\"line_number\":null,\"content\":null}"
+}
+
+test "small result payloads" {
+    assert std.json.encode(SendResult { ok: true }) == "{\"ok\":true}"
+    assert std.json.encode(ResizeResult { resized: true }) == "{\"resized\":true}"
+    assert std.json.encode(CleanResult { removed: 2 }) == "{\"removed\":2}"
+    assert std.json.encode(ExportResult { path: "/tmp/x", lines: 7 }) == "{\"path\":\"/tmp/x\",\"lines\":7}"
+}
+
+test "response ok envelope" {
+    assert encode_ok("r", JobState.Ready) == "{\"id\":\"r\",\"ok\":true,\"data\":\"ready\",\"error\":null}"
+    assert encode_ok("r", SendResult { ok: true }) == "{\"id\":\"r\",\"ok\":true,\"data\":{\"ok\":true},\"error\":null}"
+}
+
+test "response error envelope" {
+    assert encode_error("r", "boom") == "{\"id\":\"r\",\"ok\":false,\"data\":null,\"error\":\"boom\"}"
+}
+
+test "response decodes dynamically" {
+    let ok: Response<std.json.Value> = decode_response("{\"id\":\"r\",\"ok\":true,\"data\":{\"x\":1},\"error\":null}")?
+    assert ok.id == "r"
+    assert ok.ok
+    assert ok.error == Option.None
+    match ok.data {
+        .Some(value) => assert value.get("x")?.as_u64() == .Some(1u64),
+        .None => assert false,
+    }
+    let err: Response<std.json.Value> = decode_response("{\"id\":\"r\",\"ok\":false,\"data\":null,\"error\":\"boom\"}")?
+    assert !err.ok
+    assert err.data == Option.None
+    assert err.error == Option.Some("boom")
+}
+
+test "response typed round trip and decode ok" {
+    let status: JobStatus = JobStatus { state: JobState.Exited, restart_count: 1 }
+    let text: str = encode_ok("r", status.clone())
+    let decoded: JobStatus = decode_ok<JobStatus>(text)?
+    assert decoded == status
+}
+
+test "response decode ok rejects error envelope" {
+    let failed = try {
+        let _: JobStatus = decode_ok<JobStatus>("{\"id\":\"r\",\"ok\":false,\"data\":null,\"error\":\"boom\"}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "response encode and decode methods" {
+    let response: Response<LogLine> = response_ok("r", LogLine { line_number: 1, content: "x" })
+    let text: str = response.encode()
+    let back: Response<LogLine> = Response.decode<LogLine>(text)?
+    assert back == response
+}
+
+test "response rejects missing envelope fields" {
+    let failed = try {
+        let _: Response<std.json.Value> = decode_response("{\"id\":\"r\"}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
