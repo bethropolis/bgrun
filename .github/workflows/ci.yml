@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  blood:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.19/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Clang
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends clang lld
+
+      - name: Check, test, and build Blood port
+        run: |
+          cd blood
+          ./build.sh
+          blood lint
+          target/bgrun --version

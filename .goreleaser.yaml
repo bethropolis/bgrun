@@ -5,12 +5,17 @@ project_name: bgrun
 before:
   hooks:
     - rustup default stable
-    - cargo install --locked cargo-zigbuild
 
+# GoReleaser OSS has no custom builder, so the rust builder is used purely as
+# an artifact adapter: its `tool` compiles the Blood implementation under
+# blood/ for each target.
 builds:
   - id: bgrun
     builder: rust
     binary: bgrun
+    dir: .
+    tool: ./scripts/blood-goreleaser-build
+    command: build
     flags:
       - --release
       - -p=bgrun-cli
@@ -21,6 +26,9 @@ builds:
   - id: bgrun-daemon
     builder: rust
     binary: bgrun-daemon
+    dir: .
+    tool: ./scripts/blood-goreleaser-build
+    command: build
     flags:
       - --release
       - -p=bgrun-daemon

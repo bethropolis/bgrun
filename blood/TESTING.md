@@ -24,7 +24,7 @@ tests. Tests live beside their code as `*_tests.blood`.
 ./build.sh
 ```
 
-runs check, test, and builds:
+runs `blood pkg fetch`, check, test, and builds:
 
 - `target/bgrun` (`bgrun.cli.main`)
 - `target/bgrun-daemon` (`bgrun.daemon.main`)

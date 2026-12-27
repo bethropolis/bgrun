@@ -1,0 +1,95 @@
+#!/bin/sh
+# GoReleaser build adapter for the Blood implementation of bgrun.
+#
+# GoReleaser OSS has no custom/prebuilt builder, so the builds in
+# .goreleaser.yaml use the Rust builder with this script as their `tool`. It
+# receives cargo-shaped arguments (`build --target=<triple> --release
+# -p=<crate>`) and compiles the corresponding Blood entry instead, placing the
+# result where GoReleaser expects it: <repo>/target/<triple>/release/<binary>.
+set -eu
+
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+
+blood_bin=${BLOOD:-}
+if [ -z "$blood_bin" ]; then
+    if [ -x "$HOME/.blood/bin/blood" ]; then
+        blood_bin="$HOME/.blood/bin/blood"
+    elif command -v blood >/dev/null 2>&1; then
+        blood_bin=$(command -v blood)
+    fi
+fi
+if [ -z "$blood_bin" ] || [ ! -x "$blood_bin" ]; then
+    echo "blood-goreleaser-build: Blood compiler not found (set BLOOD or install to ~/.blood/bin/blood)" >&2
+    exit 1
+fi
+
+target=""
+entry=""
+binary=""
+for arg in "$@"; do
+    case "$arg" in
+        --target=*) target=${arg#--target=} ;;
+        -p=bgrun-cli|--package=bgrun-cli)
+            entry=bgrun.cli.main
+            binary=bgrun
+            ;;
+        -p=bgrun-daemon|--package=bgrun-daemon)
+            entry=bgrun.daemon.main
+            binary=bgrun-daemon
+            ;;
+    esac
+done
+
+if [ -z "$target" ] || [ -z "$entry" ] || [ -z "$binary" ]; then
+    echo "blood-goreleaser-build: expected --target=<triple> and -p=bgrun-cli|bgrun-daemon" >&2
+    exit 1
+fi
+
+out_dir="$repo_root/target/$target/release"
+mkdir -p "$out_dir"
+out="$out_dir/$binary"
+
+extra_env=""
+cleanup_dir=""
+case "$target" in
+    aarch64-*)
+        clang=${BLOOD_CLANG:-clang}
+        sysroot=${BLOOD_AARCH64_SYSROOT:-/usr/aarch64-linux-gnu}
+        gcc_dir=${BLOOD_AARCH64_GCC:-}
+        if [ -z "$gcc_dir" ]; then
+            for d in "$sysroot/usr/lib/gcc/aarch64-linux-gnu"/* \
+                /usr/lib/gcc-cross/aarch64-linux-gnu/*; do
+                if [ -d "$d" ] && [ -e "$d/crtbegin.o" ]; then
+                    gcc_dir=$d
+                fi
+            done
+        fi
+        if [ ! -e "$sysroot/lib/libc.so.6" ] || [ -z "$gcc_dir" ]; then
+            echo "blood-goreleaser-build: missing aarch64 sysroot or gcc cross directory" >&2
+            exit 1
+        fi
+        cleanup_dir=$(mktemp -d)
+        trap 'rm -rf "$cleanup_dir"' EXIT HUP INT TERM
+        shim="$cleanup_dir/blood-cc"
+        cat > "$shim" <<EOF
+#!/bin/sh
+for a in "\$@"; do
+    case "\$a" in
+        -E|--version|-dumpmachine) exec $clang "\$@" ;;
+        -c|-S) exec $clang -B$gcc_dir -L$gcc_dir -L$sysroot/lib "\$@" ;;
+    esac
+done
+exec $clang -B$gcc_dir -L$gcc_dir -L$sysroot/lib -fuse-ld=lld "\$@" -fuse-ld=lld -Wl,-z,nopack-relative-relocs
+EOF
+        chmod 0755 "$shim"
+        extra_env="BLOOD_CC=$shim"
+        ;;
+esac
+
+cd "$repo_root/blood"
+"$blood_bin" pkg fetch >/dev/null
+if [ -n "$extra_env" ]; then
+    env BLOOD_OBJ_CACHE=0 "$extra_env" "$blood_bin" build --release --target "$target" "$entry" -o "$out"
+else
+    env BLOOD_OBJ_CACHE=0 "$blood_bin" build --release --target "$target" "$entry" -o "$out"
+fi

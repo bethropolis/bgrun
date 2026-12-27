@@ -1,223 +1,109 @@
 # Architecture
 
-bgrun is split into 4 crates with a strict dependency graph. The daemon and CLI never link directly — they communicate over a Unix socket using a plain-text NDJSON protocol.
+bgrun is implemented in Blood under `blood/`. The daemon and CLI are separate
+processes that communicate over a Unix socket using newline-delimited JSON
+(NDJSON). The Rust crates in `crates/` are kept as the legacy reference
+implementation.
 
-## Crate layout
+## Package layout
 
-![bgrun Architecture Diagram](architecture.svg)
+- **`blood/proto`** (`bgrun.proto`) — zero effects. Wire/model types, JSON
+  codecs, command and response shapes.
+- **`blood/core`** (`bgrun.core`) — zero effects. Job state machine, store,
+  `bgrun.toml`, paths, IDs, and shell quoting.
+- **`blood/daemon`** (`bgrun.daemon`) — Unix-socket server, process
+  supervision, logs, readiness, limits, and stats.
+- **`blood/cli`** (`bgrun.cli`) — user-facing CLI, MCP server, daemon client,
+  daemon autostart, schemas, and completions.
+- **`blood/tui`** (`bgrun.tui`) — full-screen terminal UI built on `pkg/tui`
+  and `pkg/vt`.
+- **`blood/static`** — checked-in man page, shell completions, and skill/docs
+  assets.
 
-- **`bgrun-proto`** — zero I/O. Types only. Any crate can depend on it.
-- **`bgrun-core`** — zero I/O. Pure logic and data structures. Depends only on `bgrun-proto`.
-- **`bgrun-cli`** — depends on `bgrun-proto` + `bgrun-core`. Talks to daemon over Unix socket.
-- **`bgrun-daemon`** — depends on `bgrun-proto` + `bgrun-core`. Full daemon with tokio, nix, tracing.
-
-The CLI never imports `bgrun-daemon`. Path utilities (`socket_path`, `state_dir`) are in `bgrun-proto::paths` so both crates share them without coupling.
-
----
-
-## Daemon lifecycle
-
-### Startup
-
-1. The CLI detects whether the daemon socket exists.
-2. If missing, it spawns `bgrun-daemon` as a child process (no arguments).
-3. The daemon process forks itself:
-   - The parent exits immediately, returning control to the CLI.
-   - The child continues as the actual daemon.
-4. The child calls `setsid()` to create a new session and detach from the terminal.
-5. `BGRUN_DAEMONIZED=1` is set to prevent recursive double-fork.
-
-### Socket setup
-
-The daemon binds a Unix domain socket at `$XDG_RUNTIME_DIR/bgrun/daemon.sock` (or `/tmp/bgrun-$UID/daemon.sock` as fallback). It listens in a tokio accept loop, spawning a new task per connection.
-
-### Orphan re-adoption
-
-On startup, the daemon reads all persisted jobs from `$XDG_DATA_DIR/bgrun/jobs/$ID/`:
-
-1. **If PID is alive** (`kill(pid, 0)` succeeds): the job is re-inserted into the in-memory store and a background task monitors it every 2 seconds.
-2. **If PID is dead**: the job is marked `Crashed` in status.json.
-
-This ensures no monitoring gap after a daemon restart.
-
-### Shutdown
-
-The daemon runs until killed (`pkill bgrun-daemon`) or an idle timeout expires. On restart via the CLI, the new instance re-adopts orphaned children as described above.
-
-### Reactive idle auto-shutdown
-
-The daemon spawns a background monitor that uses `tokio::sync::Notify` for **zero-CPU idle polling**:
-
-1. A global `LIFECYCLE_NOTIFY` static is defined in `runner.rs`.
-2. Every job spawn (`spawn_job`, `spawn_pty_job`) and job exit (`handle_job_exit`) calls `.notify_one()`.
-3. The monitor loop:
-   - **Active jobs > 0**: parks indefinitely on `.notified().await` — 0 CPU usage.
-   - **Active jobs = 0**: races `.notified()` against `BGRUN_IDLE_TIMEOUT` (default 60s).
-4. On timeout expiry, the socket file is deleted and the process exits.
-
-This replaces any periodic polling approach, ensuring the daemon consumes no CPU while idle.
-
----
+`proto` and `core` declare `caps: []`; OS effects live in `daemon`, `cli`, and
+`tui`.
 
 ## Protocol
 
-The CLI and daemon communicate over a Unix socket using **NDJSON** (Newline-Delimited JSON).
-
-### Request
+The daemon listens on a Unix socket and accepts one JSON request per line:
 
 ```json
-{"id":"req-uuid","command":"Run","args":{"cmd":["sleep","300"],"name":"sleeper",...}}
+{"id":"req-1","command":"Run","args":{"cmd":["sleep","5"]}}
 ```
 
-One JSON object per line. The `command` field uses tagged enum serialization (`serde`'s `#[serde(tag = "command", content = "args")]`) so all commands share the same outer envelope.
-
-### Response
+Replies are one JSON object per line:
 
 ```json
-{"id":"req-uuid","ok":true,"data":{"id":"abc123","state":"running",...}}
-{"id":"req-uuid","ok":false,"error":"job not found"}
+{"id":"req-1","ok":true,"data":{"id":"..."},"error":null}
 ```
 
-Every request gets exactly one response line. The response format is:
-- `req_id` — matches the request's `id`
-- `ok` — boolean success indicator
-- `data` — command-specific payload (only when `ok` is true)
-- `error` — error message string (only when `ok` is false)
+Commands, arguments, and results are the `bgrun.proto` types shared by the CLI,
+MCP server, TUI, and tests. `Attach` and `StreamLogs` hijack the connection
+after an ack: raw PTY bytes or NDJSON log frames follow on the same socket until
+the client disconnects.
 
-### Commands
+## Paths and lifecycle
 
-| Command | Request args | Response data |
-|---|---|---|
-| `Run` | `RunArgs { cmd, name, workspace, readiness, restart, pty, max_runtime_ms, max_rss_mb, env, after, cwd, pty_cols, pty_rows }` | `JobRecord` |
-| `RunGroup` | `{ jobs: Vec<RunArgs> }` | `Vec<JobRecord>` |
-| `Status` | `{ id }` | `JobStatus` |
-| `List` | `{ workspace? }` | `Vec<JobRecord>` |
-| `Kill` | `{ id?, workspace? }` | `{ killed: Vec<String> }` |
-| `Tail` | `{ id, lines, digest, level?, strip_ansi }` | `{ lines: Vec<LogLine> }` or `LogDigest` |
-| `Diff` | `{ id, lines?, strip_ansi }` | `{ cursor: u64, lines: Vec<LogLine> }` |
-| `Wait` | `{ id, timeout_ms }` | `WaitResult { ready: bool, elapsed_ms: u64 }` |
-| `Send` | `{ id, data }` | `{ ok: true }` |
-| `Stats` | `{ id }` | `ResourceStats { cpu_pct, rss_mb, uptime_secs }` |
-| `Attach` | `{ id, replay }` | hijacks socket for raw byte streaming; `replay` sends buffered PTY bytes after the ack |
-| `Expect` | `{ id, pattern, is_regex, timeout_ms }` | `{ matched: bool, line_number, content }` |
-| `ResizePty` | `{ id, cols, rows }` | `{ resized: true }` |
+- Socket: `$XDG_RUNTIME_DIR/bgrun/daemon.sock`, falling back to
+  `/tmp/bgrun-<uid>/daemon.sock`.
+- State: `$XDG_DATA_HOME/bgrun` (or `$HOME/.local/share/bgrun`), with one
+  directory per job under `jobs/<id>/` holding `meta.json`, `status.json`,
+  `stdout.log`, and rotated logs. The daemon also keeps `daemon.pid`,
+  `daemon.log`, and an audit log.
+- The CLI autostarts the daemon when the socket is not connectable. It spawns
+  the sibling `bgrun-daemon` binary through `/bin/sh` + `setsid`, detached with
+  `BGRUN_DAEMONIZED=1` and output redirected to `daemon.log`, then waits up to
+  five seconds for the socket. The daemon never re-detaches itself.
+- The daemon shuts down on `INT`/`TERM` (terminating jobs with `TERM`, then
+  `KILL`), ignores `HUP`, and exits after `BGRUN_IDLE_TIMEOUT` seconds with no
+  live jobs (default 60; `0` disables).
 
----
+## Job supervision
 
-## Process lifecycle
+One daemon process supervises every job from a single event loop built on
+`std.sync.IoSlot` and `wait_any`: the listener, signal watcher, Linux `SIGCHLD`
+signalfd, wake eventfd, child pipes, and PTY masters are readiness sources, and
+absolute deadlines drive readiness, health, restart, runtime, RSS, and
+kill-escalation timers. There is no fixed tick loop; when idle the daemon burns
+no CPU apart from a once-per-second scope-cancellation recheck.
 
-### Spawn (runner.rs)
+Piped children use raw POSIX pipes with nonblocking parent ends and
+`posix_spawnp`; PTYs use the shared `pty` package. Connection handlers and job
+commands enqueue work in shared state and wake the supervisor through one
+eventfd, so there are no per-job async tasks. Jobs move through
+`starting -> running -> ready -> exited/crashed/killed`, with restart policies
+`never`, `on-crash`, `on-failure`, and `always`, plus backoff and max-retries.
+Jobs get a PTY by default (`--piped`/`--no-pty` for pipes). cgroup v2 memory,
+CPU, and pids limits and `--sandbox` (new network and IPC namespaces, plus a
+user namespace when rootless) are applied at spawn; when they cannot be applied
+the job fails loudly instead of running unconstrained. Persisted jobs are
+re-adopted on daemon start.
 
-1. **Idempotency check**: if a named job already exists and is alive, return its record.
-2. **Dependency wait**: if `after` is set, poll the store until the named job reaches `Ready`, `Exited`, `Crashed`, or `Killed` (120s timeout).
-3. **Spawn**: `tokio::process::Command` with piped stdin/stdout/stderr, process group 0.
-4. **Output capture**: stdout and stderr are piped to async tasks that write to `stdout.log` with log rotation at 50MB.
-5. **Stdin handle**: stored in a global `HashMap<String, ChildStdin>` keyed by job ID.
-6. **Ready check**: if `readiness` is set, spawn a background task that polls every 200ms up to 60s.
-7. **Max runtime**: if `max_runtime_ms` is set, a tokio sleep task fires after the duration, killing the job if still alive.
-8. **Memory limit**: if `max_rss_mb` is set, a background task polls RSS every 1s and kills the job if exceeded.
-9. **Lifecycle notify**: `LIFECYCLE_NOTIFY.notify_one()` is called to wake the auto-shutdown monitor.
-10. **Persist**: write `meta.json` (full `JobRecord`) and `status.json` to disk.
+## Logs and readiness
 
-### Monitor
+Each job's output is written as NDJSON log lines (line number, content,
+timestamp, stream) and rotated by size and keep count, while an in-memory
+screen buffer keeps the latest terminal rows and partial lines. Consumers use
+`tail`, `diff` (per-job cursor), `screen`, `export`, and streaming log
+subscriptions.
 
-After spawn, the daemon spawns `monitor_job()` which:
-1. Awaits the child process exit.
-2. Determines exit type (SIGKILL → Crashed, non-zero exit → Crashed, zero exit → Exited).
-3. If `restart = OnCrash` and the process crashed, spawns a new instance after `backoff_ms` delay.
-4. Writes status.json.
+Readiness strategies are log substring, log regex, TCP port, HTTP poll, and
+file exists; health checks reuse them. `wait` blocks until ready, terminal
+state, or timeout. `expect` matches log lines, or unflushed prompt bytes, by
+substring or regex.
 
-### Kill
+## TUI
 
-1. Send `SIGTERM` to the process group (`killpg`).
-2. Wait up to 5 seconds.
-3. If still alive, send `SIGKILL` to the process group.
-4. Transition state to `Killed`.
+`bgrun tui` runs a full-screen interface on `pkg/tui` + `pkg/vt`: job rail,
+embedded terminal stage, log view, command palette, settings overlay, themes,
+and mouse support. The default theme (`terminal`) inherits the terminal's
+default foreground/background, transparency, and ANSI palette, and uses the
+OSC 11 / DEC 2031 background report to adapt muted text to light backgrounds.
+Settings live in `$XDG_CONFIG_HOME/bgrun/tui.toml`. Quitting the TUI leaves the
+daemon and all jobs running.
 
----
+## More detail
 
-## Readiness system
-
-Four checker implementations, all implementing the `ReadinessChecker` async trait:
-
-| Strategy | Checker | Mechanism |
-|---|---|---|
-| `LogPattern("string")` | `LogPatternChecker` | Reads the log file from last offset, searches for substring. Offset-tracked to avoid re-scanning. |
-| `TcpPort(3000)` | `TcpPortChecker` | `TcpStream::connect("127.0.0.1:3000")` |
-| `HttpPoll("http://...")` | `HttpPollChecker` | `reqwest::GET`, 500ms timeout, checks for 2xx |
-| `FileExists("/path")` | `FileExistsChecker` | `tokio::fs::metadata()` |
-
-The `readiness_loop` polls the checker every 200ms. Exits immediately if:
-- Checker returns `true` → transition to `Ready`, persist status.
-- Job is no longer alive (killed/crashed) → stop polling.
-- 60-second timeout elapses → stop polling (job stays in `Running`).
-
----
-
-## Persistence
-
-Jobs are persisted to disk under `$XDG_DATA_DIR/bgrun/jobs/$ID/`:
-
-```
-jobs/abc123/
-├── meta.json     # Full JobRecord (cmd, name, workspace, pid, state, readiness, restart, pty, max_runtime, max_rss_mb, env)
-├── status.json   # Current state, exit_code, ready_at, restart_count, cursor
-└── stdout.log    # Captured stdout/stderr (rotated at 50MB → stdout.log.1)
-```
-
-- **meta.json** is written once on spawn. Contains all configuration needed to re-create the job.
-- **status.json** is updated on state transitions. Restored on daemon restart.
-- **stdout.log** grows unbounded. Rotated at 50MB. The daemon writes with `tokio::fs::File::create(true).append(true)`.
-
-An audit log at `$XDG_DATA_DIR/bgrun/audit.log` records daemon startup timestamps in NDJSON format.
-
----
-
-## Resource monitoring
-
-A global `SYSINFO_SYSTEM` static (`once_cell::sync::Lazy<Arc<Mutex<System>>>`) is initialized once in `runner.rs`. Both `get_stats` and the memory monitor share this single instance, avoiding per-call allocation:
-
-```rust
-let mut sys = SYSINFO_SYSTEM.lock().unwrap();
-sys.refresh_processes(ProcessesToUpdate::All);
-let proc = sys.process(Pid::from_u32(pid));
-// proc.cpu_usage(), proc.memory(), proc.run_time()
-```
-
-### Memory RSS guardrails
-
-When `--max-rss <MB>` is passed to `bgrun run`, the daemon spawns `monitor_memory_limit()` — a tokio task that polls RSS every 1 second. If the process exceeds the limit, it is killed through the normal kill flow (SIGTERM → SIGKILL).
-
-The `max_rss_mb` value is persisted in `meta.json` and restored on daemon restart, so memory limits survive reboots.
-
----
-
-## Tool schemas
-
-`bgrun schema <command>` prints JSON Schema (draft-07) for any command's argument struct using the `schemars` crate. The derive macros are on `RunArgs`, `KillArgs`, `TailArgs`, `Command`, `ReadinessStrategy`, and `RestartPolicy` in `bgrun-proto`.
-
-This allows AI agents to discover expected input shapes at runtime without hardcoded tool definitions.
-
----
-
-## ID resolution
-
-`JobStore::resolve_id()` accepts three formats:
-1. **Full UUID** — exact match against the job's canonical ID.
-2. **Job name** — exact match against the name index (`--name`).
-3. **Unique prefix** — at least 4 characters matching exactly one job's UUID.
-
-This is called at the start of every daemon handler, so `bgrun tail abc1`, `bgrun status my-server`, and `bgrun kill 55f3a` all work transparently.
-
----
-
-## Log tail implementation
-
-`tail_lines` uses a two-pass approach to avoid loading the entire file into memory:
-
-1. **Pass 1**: scan forward, tracking newline byte positions in a ring buffer of N+1 entries.
-2. **Pass 2**: seek to the start offset of the Nth-from-last line, read only that tail portion.
-
-`diff_since` seeks directly to the cursor offset from `status.json`, counting lines from start for correct line numbering.
-
-This works for log files of any size without O(file_size) memory usage.
+See `blood/README.md` in the repository for the preserved contracts, known
+deviations, and build instructions, and `blood/TESTING.md` for the test suite
+and smoke harnesses.

@@ -6,64 +6,20 @@ if [[ "$(uname -s)" != "Linux" ]]; then
   exit 1
 fi
 
-if ! command -v cargo >/dev/null 2>&1; then
-  echo "cargo is required (Rust toolchain). Install Rust from https://rustup.rs/"
-  exit 1
-fi
-
-# version_ge HAVE NEED — true if HAVE >= NEED (numeric, dot-separated)
-version_ge() {
-  local IFS=.
-  local -a have need
-  read -ra have <<< "$1"
-  read -ra need <<< "$2"
-  local i h n
-  for ((i = 0; i < ${#need[@]}; i++)); do
-    h="${have[i]:-0}"
-    n="${need[i]:-0}"
-    h="${h%%[^0-9]*}"
-    n="${n%%[^0-9]*}"
-    if ((10#$h > 10#$n)); then return 0; fi
-    if ((10#$h < 10#$n)); then return 1; fi
-  done
-  return 0
-}
-
-# The repo pins a toolchain via rust-toolchain.toml. If that exact toolchain
-# is broken or missing locally, fall back to any installed toolchain >= MSRV.
-# NOTE: probe with `rustc`, not `cargo --version` — cargo prints its own
-# version without ever invoking rustc, so it passes even on a broken toolchain.
-ensure_working_toolchain() {
-  if rustc --version >/dev/null 2>&1; then
+find_blood() {
+  if [[ -n "${BLOOD:-}" ]]; then
+    printf '%s\n' "$BLOOD"
     return 0
   fi
-  if ! command -v rustup >/dev/null 2>&1; then
-    echo "cargo is not working and rustup is unavailable; reinstall Rust from https://rustup.rs/"
-    exit 1
+  if command -v blood >/dev/null 2>&1; then
+    command -v blood
+    return 0
   fi
-  local msrv
-  msrv="$(sed -n 's/^rust-version *= *"//p' Cargo.toml 2>/dev/null | head -n1 | cut -d'"' -f1 || true)"
-  [[ -z "$msrv" ]] && msrv="1.90"
-  echo "Pinned toolchain unavailable; looking for any installed toolchain >= ${msrv}..."
-  local best_toolchain="" best_version="0.0" name ver
-  while IFS= read -r line; do
-    name="${line%% *}"
-    [[ -z "$name" ]] && continue
-    # NOTE: `|| true` — a broken toolchain makes this pipeline fail, and
-    # `set -e`/`pipefail` would otherwise kill the whole installer here.
-    ver="$(rustup run "$name" rustc --version 2>/dev/null | awk '{print $2}' || true)"
-    [[ -z "$ver" ]] && continue
-    if version_ge "$ver" "$msrv" && version_ge "$ver" "$best_version"; then
-      best_version="$ver"
-      best_toolchain="$name"
-    fi
-  done < <(rustup toolchain list 2>/dev/null)
-  if [[ -z "$best_toolchain" ]]; then
-    echo "No working Rust toolchain >= ${msrv} found. Try: rustup toolchain install stable"
-    exit 1
+  if [[ -x "${HOME}/.blood/bin/blood" ]]; then
+    printf '%s\n' "${HOME}/.blood/bin/blood"
+    return 0
   fi
-  echo "Using toolchain ${best_toolchain} (rustc ${best_version})"
-  export RUSTUP_TOOLCHAIN="$best_toolchain"
+  return 1
 }
 
 install_skill=false
@@ -72,6 +28,9 @@ print_skill=false
 usage() {
   cat <<'USAGE'
 Usage: ./install.sh [--install-skill] [--print-skill]
+
+Builds and installs the Blood implementation of bgrun. Requires the Blood
+compiler (0.0.19+), found via $BLOOD, PATH, or ~/.blood/bin/blood.
 
   --install-skill  Copy docs/bgrun skill to ~/.config/opencode/skills/<skill name>/
   --print-skill    Print docs/bgrun/SKILL.md to stdout and exit unless combined
@@ -146,16 +105,31 @@ done <<< "$banner"
 echo
 echo
 
-echo "==> Building bgrun (release)..."
-ensure_working_toolchain
-cargo build --release -p bgrun-cli -p bgrun-daemon
+blood_bin="$(find_blood || true)"
+if [[ -z "$blood_bin" || ! -x "$blood_bin" ]]; then
+  echo "Blood compiler not found (set BLOOD, or put it on PATH / at ~/.blood/bin/blood)."
+  echo "Install it from https://github.com/anomalyco/blood:"
+  echo "  curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.19/tools/install/install.sh -o /tmp/blood-install.sh"
+  echo "  sh /tmp/blood-install.sh --version 0.0.19"
+  echo "  export PATH=\"\$HOME/.blood/bin:\$PATH\""
+  exit 1
+fi
+
+echo "==> Building bgrun (release) with Blood..."
+mkdir -p "${repo_root}/blood/target"
+(
+  cd "${repo_root}/blood"
+  "$blood_bin" pkg fetch
+  "$blood_bin" build bgrun.cli.main -o target/bgrun
+  "$blood_bin" build bgrun.daemon.main -o target/bgrun-daemon
+)
 
 install_dir="${HOME}/.local/bin"
 mkdir -p "$install_dir"
 
 echo "==> Installing binaries to ${install_dir}..."
-install -m 0755 target/release/bgrun "$install_dir/bgrun"
-install -m 0755 target/release/bgrun-daemon "$install_dir/bgrun-daemon"
+install -m 0755 "${repo_root}/blood/target/bgrun" "$install_dir/bgrun"
+install -m 0755 "${repo_root}/blood/target/bgrun-daemon" "$install_dir/bgrun-daemon"
 
 if $install_skill; then
   if command -v opencode >/dev/null 2>&1 || [[ -d "${HOME}/.config/opencode" ]]; then

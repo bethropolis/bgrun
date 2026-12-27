@@ -1,6 +1,6 @@
-# bgrun — Blood port
+# bgrun — Blood implementation
 
-This is the idiomatic Blood implementation of bgrun, living beside the original Rust crates.
+This is the Blood implementation of bgrun, living beside the legacy Rust crates.
 
 - Compiler: `~/.blood/bin/blood` (0.0.19). Run `blood check`, `blood test`, `blood lint`, and `blood build <entry> -o <path>` from `blood/` or a member package.
 - Workspace members: `proto` (`bgrun.proto`), `core` (`bgrun.core`), `daemon` (`bgrun.daemon`), `cli` (`bgrun.cli`), `tui` (`bgrun.tui`).

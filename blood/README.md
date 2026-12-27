@@ -1,8 +1,9 @@
 # bgrun (Blood)
 
-Idiomatic Blood port of [bgrun](../README.md): a background process runner for
-AI-agent workflows, with a daemon, CLI, stateless MCP server, and a full-screen
-TUI. The Rust crates in `../crates/` remain the reference implementation.
+The Blood implementation of [bgrun](../README.md): a background process runner
+for AI-agent workflows, with a daemon, CLI, stateless MCP server, and a
+full-screen TUI. The Rust crates in `../crates/` remain as the legacy reference
+implementation.
 
 ## Packages
 
@@ -102,17 +103,19 @@ daemon and all jobs running.
 ## Build and test
 
 Blood 0.0.19 is expected at `~/.blood/bin/blood`; dependencies are Blood
-packages pinned by `package.lock`.
+packages pinned by `package.lock`. `build.sh` fetches them with
+`blood pkg fetch` before checking and testing.
 
 ```sh
-./build.sh          # check + test + build both binaries
+./build.sh          # fetch deps, check, test, build both binaries
 blood check
 blood test          # 291 tests
 blood lint
 ```
 
 `build.sh` writes `target/bgrun` (CLI) and `target/bgrun-daemon` (daemon);
-`target/` is gitignored. To build by hand:
+`target/` is gitignored. The repository's `../install.sh` builds and installs
+the same binaries into `~/.local/bin`. To build by hand:
 
 ```sh
 blood build bgrun.cli.main -o target/bgrun
@@ -125,7 +128,7 @@ blood build bgrun.daemon.main -o target/bgrun-daemon
 bgrun run --name web --ready-when "Listening on" -- python -m http.server
 bgrun list
 bgrun status web
-bgrun tail web -n 100
+bgrun tail web --lines 100
 bgrun send web "GET / HTTP/1.0"$'\r\n\r\n'
 bgrun expect web "200 OK" --timeout 5s
 bgrun screen web

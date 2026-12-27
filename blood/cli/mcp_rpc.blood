@@ -84,7 +84,7 @@ pub fn initialize_result(params: std.json.Value) -> std.json.Value {
     capabilities.push("tools", tools.finish())
     let server_info: std.json.ObjectBuilder = std.json.object()
     server_info.push("name", std.json.Value.Str { value: "bgrun" })
-    server_info.push("version", std.json.Value.Str { value: "0.8.0" })
+    server_info.push("version", std.json.Value.Str { value: "0.9.0" })
     let result: std.json.ObjectBuilder = std.json.object()
     result.push("protocolVersion", std.json.Value.Str { value: chosen })
     result.push("capabilities", capabilities.finish())

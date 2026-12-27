@@ -17,17 +17,32 @@ jobs:
         with:
           fetch-depth: 0
 
+      # GoReleaser's rust builder is used only as an artifact adapter for the
+      # Blood binaries; it still registers the declared targets via rustup.
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.19/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Set up Zig
-        uses: mlugg/setup-zig@v2
+      - name: Install cross-compilation toolchain
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends \
+            clang lld binutils binutils-aarch64-linux-gnu \
+            gcc-aarch64-linux-gnu libc6-arm64-cross libc6-dev-arm64-cross \
+            linux-libc-dev-arm64-cross file
 
-      - name: Test
-        run: cargo test --workspace --all-targets
+      - name: Test Blood port
+        run: |
+          cd blood
+          blood pkg fetch
+          blood check
+          blood test
+          blood lint
 
       - name: Run GoReleaser snapshot
         if: github.ref_type != 'tag'

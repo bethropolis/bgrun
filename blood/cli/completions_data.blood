@@ -302,7 +302,7 @@ complete -c bgrun -l help -d "Print help" -s h
 /// The CLI man page in troff, generated from the Rust CLI and embedded.
 pub const MAN_PAGE: str = r#".ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH bgrun 1  "bgrun 0.8.0"
+.TH bgrun 1  "bgrun 0.9.0"
 .SH NAME
 bgrun \- Background process runner for AI agent workflows
 .SH SYNOPSIS
@@ -390,5 +390,5 @@ Run a stateless stdio MCP server (JSON\-RPC 2.0 over stdin/stdout)
 bgrun\-help(1)
 Print this message or the help of the given subcommand(s)
 .SH VERSION
-vv0.8.0\-2\-gca3ab62+gca3ab62
+v0.9.0
 "#

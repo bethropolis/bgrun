@@ -15,6 +15,7 @@ BLOOD=${BLOOD:-$HOME/.blood/bin/blood}
 
 mkdir -p target
 
+"$BLOOD" pkg fetch
 "$BLOOD" check
 "$BLOOD" test
 "$BLOOD" build bgrun.cli.main -o target/bgrun
