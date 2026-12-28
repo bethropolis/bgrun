@@ -78,6 +78,15 @@ case "$target" in
         cross_inc="$cross_root/include"
         mkdir -p "$cross_root/bin" "$cross_inc"
         cp -RL "$sysroot/include/." "$cross_inc/"
+        # Debian/Ubuntu cross glibc linker scripts name absolute host paths already
+        # prefixed with the sysroot, so lld must not prepend the sysroot again.
+        link_sysroot=""
+        for script in "$sysroot/lib/libc.so" "$sysroot/lib/libm.so"; do
+            if [ -f "$script" ] && grep -Fq "$sysroot/" "$script"; then
+                link_sysroot="-Wl,--sysroot=/"
+                break
+            fi
+        done
         shim="$cross_root/bin/clang"
         cat > "$shim" <<EOF
 #!/bin/sh
@@ -85,6 +94,7 @@ clang='$clang'
 gcc_dir='$gcc_dir'
 sysroot='$sysroot'
 inc='$cross_inc'
+link_sysroot='$link_sysroot'
 for a in "\$@"; do
     case "\$a" in
         --version|-dumpmachine) exec "\$clang" "\$@" ;;
@@ -92,7 +102,7 @@ for a in "\$@"; do
         -c|-S) exec "\$clang" --sysroot "\$sysroot" -isystem "\$inc" -B"\$gcc_dir" -L"\$gcc_dir" -L"\$sysroot/lib" "\$@" ;;
     esac
 done
-exec "\$clang" --sysroot "\$sysroot" -B"\$gcc_dir" -L"\$gcc_dir" -L"\$sysroot/lib" -fuse-ld=lld "\$@" -fuse-ld=lld -Wl,-z,nopack-relative-relocs
+exec "\$clang" --sysroot "\$sysroot" -B"\$gcc_dir" -L"\$gcc_dir" -L"\$sysroot/lib" \$link_sysroot -fuse-ld=lld "\$@" -fuse-ld=lld -Wl,-z,nopack-relative-relocs
 EOF
         chmod 0755 "$shim"
         extra_env="BLOOD_CC=$shim"
