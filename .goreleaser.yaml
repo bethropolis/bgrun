@@ -216,8 +216,8 @@ release:
 
     **Tarball:**
     ```bash
-    curl -LO https://github.com/bethropolis/bgrun/releases/download/v{{ .Version }}/bgrun_{{ .Version }}_linux_x86_64.tar.gz
-    tar -xzf bgrun_{{ .Version }}_linux_x86_64.tar.gz
+    curl -LO https://github.com/bethropolis/bgrun/releases/download/v{{ .Version }}/bgrun_{{ .Version }}_linux_amd64.tar.gz
+    tar -xzf bgrun_{{ .Version }}_linux_amd64.tar.gz
     sudo mv bgrun bgrun-daemon /usr/local/bin/
     ```
   footer: |
