@@ -1,6 +1,14 @@
 /target
-/.zig-cache/
-Cargo.lock
+/zig-out
+/dist/
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
 
 # plugin dependencies (reinstall with `bun install` in each plugin dir)
 plugins/*/node_modules/

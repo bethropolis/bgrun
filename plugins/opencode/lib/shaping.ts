@@ -1,7 +1,7 @@
-/// Token-efficiency shaping, ported from `crates/bgrun-cli/src/mcp.rs`.
+/// Token-efficiency shaping shared with the bgrun MCP server.
 /// Keep the constants in sync with `MAX_TOOL_TEXT_BYTES` / `MAX_TOOL_LINES`
-/// on the Rust side; the plugin and the MCP server enforce the same budget
-/// so agents get identical behavior over either transport.
+/// in `cli/mcp_tools.blood`; the plugin and the MCP server enforce the same
+/// budget so agents get identical behavior over either transport.
 
 export const MAX_TOOL_TEXT_BYTES = 65_536;
 export const MAX_TOOL_LINES = 1_000;

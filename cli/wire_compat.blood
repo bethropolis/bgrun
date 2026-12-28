@@ -1,0 +1,16 @@
+namespace bgrun.cli
+
+// ReadinessStrategy variants use the snake_case names `log_pattern`,
+// `http_poll`, `tcp_port`, and `file_exists`; `log_pattern_regex` is spelled
+// explicitly. `bgrun.proto` encodes and decodes those exact names, so these
+// boundary helpers are identity transforms.
+
+/// Readiness tags already use the daemon's snake_case spelling.
+pub fn compat_readiness_tags(move text: str) -> str {
+    text
+}
+
+/// Readiness tags already use the daemon's snake_case spelling.
+pub fn blood_readiness_tags(move text: str) -> str {
+    bgrun.cli.compat_readiness_tags(text)
+}

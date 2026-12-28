@@ -1,24 +1,21 @@
 # Architecture
 
-bgrun is implemented in Blood under `blood/`. The daemon and CLI are separate
-processes that communicate over a Unix socket using newline-delimited JSON
-(NDJSON). The Rust crates in `crates/` are kept as the legacy reference
-implementation.
+bgrun is written in Blood. The daemon and CLI are separate processes that
+communicate over a Unix socket using newline-delimited JSON (NDJSON).
 
 ## Package layout
 
-- **`blood/proto`** (`bgrun.proto`) — zero effects. Wire/model types, JSON
-  codecs, command and response shapes.
-- **`blood/core`** (`bgrun.core`) — zero effects. Job state machine, store,
+- **`proto`** (`bgrun.proto`) — zero effects. Wire/model types, JSON codecs,
+  command and response shapes.
+- **`core`** (`bgrun.core`) — zero effects. Job state machine, store,
   `bgrun.toml`, paths, IDs, and shell quoting.
-- **`blood/daemon`** (`bgrun.daemon`) — Unix-socket server, process
-  supervision, logs, readiness, limits, and stats.
-- **`blood/cli`** (`bgrun.cli`) — user-facing CLI, MCP server, daemon client,
-  daemon autostart, schemas, and completions.
-- **`blood/tui`** (`bgrun.tui`) — full-screen terminal UI built on `pkg/tui`
-  and `pkg/vt`.
-- **`blood/static`** — checked-in man page, shell completions, and skill/docs
-  assets.
+- **`daemon`** (`bgrun.daemon`) — Unix-socket server, process supervision,
+  logs, readiness, limits, and stats.
+- **`cli`** (`bgrun.cli`) — user-facing CLI, MCP server, daemon client, daemon
+  autostart, schemas, and completions.
+- **`tui`** (`bgrun.tui`) — full-screen terminal UI built on `pkg/tui` and
+  `pkg/vt`.
+- **`static`** — checked-in man page, shell completions, and skill/docs assets.
 
 `proto` and `core` declare `caps: []`; OS effects live in `daemon`, `cli`, and
 `tui`.
@@ -104,6 +101,6 @@ daemon and all jobs running.
 
 ## More detail
 
-See `blood/README.md` in the repository for the preserved contracts, known
-deviations, and build instructions, and `blood/TESTING.md` for the test suite
-and smoke harnesses.
+See [`docs/development.md`](development.md) for build instructions, preserved
+contracts, and known limitations, and [`docs/testing.md`](testing.md) for the
+test suite and smoke harnesses.

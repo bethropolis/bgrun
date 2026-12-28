@@ -1,0 +1,144 @@
+namespace bgrun.daemon
+
+/// Byte value of `ESC`.
+priv const ESC: u8 = 27
+/// Byte value of `BEL`.
+priv const BEL: u8 = 7
+
+/// Whether `c` is a CSI parameter or intermediate byte (`0x20..=0x3F`).
+priv fn is_csi_param(c: u8) -> bool {
+    c >= 0x20 && c <= 0x3F
+}
+
+/// Whether `c` ends a CSI sequence (`0x40..=0x7E`).
+priv fn is_csi_final(c: u8) -> bool {
+    c >= 0x40 && c <= 0x7E
+}
+
+/// Strips raw terminal handshake noise from `input` while keeping SGR color
+/// codes: OSC and DCS strings, cursor/erase reports, device attributes and
+/// keyboard-protocol replies.
+///
+/// Implemented as a byte scanner: `\x1b[31m` survives; `\x1b[35;10R`,
+/// `\x1b[?25l` and `\x1b]11;rgb:...\x07` do not.
+pub fn scrub_terminal_noise(input: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(input.len())
+    let n: u64 = input.len()
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = input.byte(i)
+        if b != ESC {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if i + 1 >= n {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let kind: u8 = input.byte(i + 1)
+        if kind == ']' {
+            // OSC: ends with BEL or ST (ESC \).
+            let (end, ok) = osc_end(input, i + 2, n)
+            if ok {
+                i = end
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+            continue
+        }
+        if kind == 'P' || kind == 'X' || kind == '^' || kind == '_' {
+            // DCS/SOS/PM/APC: end with ST.
+            match st_end(input, i + 2, n) {
+                .Some(end) => i = end,
+                .None => {
+                    out.push_byte(b)
+                    i += 1
+                }
+            }
+            continue
+        }
+        if kind == '[' {
+            let j: u64 = csi_end(input, i + 2, n)
+            if j == 0 || j > n {
+                out.push_byte(b)
+                i += 1
+                continue
+            }
+            // `j` is one past the final byte.
+            let fin: u8 = input.byte(j - 1)
+            let body: str = input[(i + 2)..(j - 1)]
+            let strip: bool = if fin == 'R' || fin == 'c' || fin == 'q' || fin == 'u' {
+                true
+            } else if fin == 'F' || fin == 'E' || fin == 'G' || fin == 'K' || fin == 'J' {
+                true
+            } else if fin == 'h' || fin == 'l' {
+                body == "?25"
+            } else {
+                false
+            }
+            if !strip {
+                out.push_bytes(input[i..j])
+            }
+            i = j
+            continue
+        }
+        // Any other ESC pair is kept verbatim.
+        out.push_byte(b)
+        out.push_byte(kind)
+        i += 2
+    }
+    out.into_str_lossy()
+}
+
+/// Finds the end (one past) of an OSC string starting at `from`, returning
+/// `(end, found)`. A BEL or ST terminates it.
+priv fn osc_end(input: str, from: u64, n: u64) -> (u64, bool) {
+    let j: u64 = from
+    while j < n {
+        let c: u8 = input.byte(j)
+        if c == BEL {
+            return (j + 1, true)
+        }
+        if c == ESC && j + 1 < n && input.byte(j + 1) == '\\' {
+            return (j + 2, true)
+        }
+        j += 1
+    }
+    (n, false)
+}
+
+/// Finds the end (one past) of an ST-terminated control string at `from`.
+priv fn st_end(input: str, from: u64, n: u64) -> Option<u64> {
+    let j: u64 = from
+    while j + 1 < n {
+        if input.byte(j) == ESC && input.byte(j + 1) == '\\' {
+            return .Some(j + 2)
+        }
+        j += 1
+    }
+    .None
+}
+
+/// Returns one past the CSI final byte starting at `from`, or 0 when the
+/// sequence is incomplete.
+priv fn csi_end(input: str, from: u64, n: u64) -> u64 {
+    let j: u64 = from
+    while j < n && is_csi_param(input.byte(j)) {
+        j += 1
+    }
+    if j < n && is_csi_final(input.byte(j)) {
+        return j + 1
+    }
+    0
+}
+
+/// Strips every ANSI escape sequence from `input` (for Tail `--strip-ansi`).
+pub fn strip_ansi_text(input: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(input.len())
+    let pending: ansi.Pending = ansi.Pending.None
+    ansi.strip_into(input, mut pending, ansi.Strip.All, mut out)
+    out.into_str_lossy()
+}

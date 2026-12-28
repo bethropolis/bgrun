@@ -1,0 +1,35 @@
+namespace bgrun.cli
+
+/// A CLI-level failure with a message already shaped for `error: ...`.
+pub struct CliError {
+    pub message: str,
+}
+
+/// Human text for an I/O failure kind, kept concise and actionable.
+pub fn io_kind_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file or directory",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid argument",
+        .Other { code } => "I/O error ${code}",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected end of file",
+        .WouldBlock => "would block",
+    }
+}
+
+/// The message text of an I/O error.
+pub fn io_text(error: std.sys.IoError) -> str {
+    "${bgrun.cli.io_kind_text(error.kind)}: ${error.path}"
+}
+
+/// Reports a CLI error on stderr and returns the conventional exit code.
+pub fn report_cli(error: bgrun.cli.CliError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: ${error.message}")
+    1
+}

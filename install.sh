@@ -29,8 +29,8 @@ usage() {
   cat <<'USAGE'
 Usage: ./install.sh [--install-skill] [--print-skill]
 
-Builds and installs the Blood implementation of bgrun. Requires the Blood
-compiler (0.0.19+), found via $BLOOD, PATH, or ~/.blood/bin/blood.
+Builds and installs bgrun. Requires the Blood compiler (0.0.19+), found via
+$BLOOD, PATH, or ~/.blood/bin/blood.
 
   --install-skill  Copy docs/bgrun skill to ~/.config/opencode/skills/<skill name>/
   --print-skill    Print docs/bgrun/SKILL.md to stdout and exit unless combined
@@ -116,9 +116,9 @@ if [[ -z "$blood_bin" || ! -x "$blood_bin" ]]; then
 fi
 
 echo "==> Building bgrun (release) with Blood..."
-mkdir -p "${repo_root}/blood/target"
+mkdir -p "${repo_root}/target"
 (
-  cd "${repo_root}/blood"
+  cd "${repo_root}"
   "$blood_bin" pkg fetch
   "$blood_bin" build bgrun.cli.main -o target/bgrun
   "$blood_bin" build bgrun.daemon.main -o target/bgrun-daemon
@@ -128,8 +128,8 @@ install_dir="${HOME}/.local/bin"
 mkdir -p "$install_dir"
 
 echo "==> Installing binaries to ${install_dir}..."
-install -m 0755 "${repo_root}/blood/target/bgrun" "$install_dir/bgrun"
-install -m 0755 "${repo_root}/blood/target/bgrun-daemon" "$install_dir/bgrun-daemon"
+install -m 0755 "${repo_root}/target/bgrun" "$install_dir/bgrun"
+install -m 0755 "${repo_root}/target/bgrun-daemon" "$install_dir/bgrun-daemon"
 
 if $install_skill; then
   if command -v opencode >/dev/null 2>&1 || [[ -d "${HOME}/.config/opencode" ]]; then

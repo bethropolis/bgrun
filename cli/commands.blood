@@ -1,0 +1,162 @@
+namespace bgrun.cli
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+/// Resolves `[ID] --name NAME` into exactly one handle.
+pub fn require_id(id: Option<str>, name: Option<str>, command: str) -> str fails { bgrun.cli.CliError } {
+    match (id, name) {
+        (.Some(_), .Some(_)) => fail bgrun.cli.CliError { message: "${command}: specify either a positional ID or --name, not both" },
+        (.Some(value), .None) => value.clone(),
+        (.None, .Some(value)) => value.clone(),
+        (.None, .None) => fail bgrun.cli.CliError { message: "${command}: a job ID or --name is required" },
+    }
+}
+
+/// Connects to the daemon, auto-starting it first.
+pub fn connect_daemon() -> DaemonClient needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bgrun.cli.CliError, std.sys.IoError } {
+    let socket: str = bgrun.cli.socket_path()
+    bgrun.cli.ensure_daemon_running(socket)?
+    bgrun.cli.connect(socket)?
+}
+
+/// Sends one command over an auto-started daemon connection and closes it.
+pub fn rpc_once(command: bgrun.proto.Command) -> std.json.Value needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let client: DaemonClient = bgrun.cli.connect_daemon()?
+    defer { bgrun.cli.shutdown(mut client) }
+    bgrun.cli.rpc(mut client, command)?
+}
+
+/// Sends one command over an auto-started daemon connection and decodes `T`.
+pub fn rpc_typed_once<T: std.Json>(command: bgrun.proto.Command) -> T needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let client: DaemonClient = bgrun.cli.connect_daemon()?
+    defer { bgrun.cli.shutdown(mut client) }
+    bgrun.cli.rpc_typed<T>(mut client, command)?
+}
+
+/// Asks a yes/no question on the terminal; only called when stdin is a TTY.
+pub fn confirm(prompt: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    bgrun.cli.out("${prompt} [y/N] ")?
+    let input: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = std.sys.Stdio.read_in(mut input)?
+    if n == 0u64 {
+        return false
+    }
+    let text: str = input.into_str_lossy()
+    let answer: str = std.text.lower(std.text.trim(text))
+    answer == "y" || answer == "yes"
+}
+
+// ---------------------------------------------------------------------------
+// Runtime entry / dispatch
+// ---------------------------------------------------------------------------
+
+/// The program entry.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+        std.os.Libc, std.os.ExitCleanup,
+    } {
+        bgrun.cli.entry()
+    }
+}
+
+/// Parses argv and dispatches, failures as `error: ...` on stderr.
+pub fn entry() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Poll, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+    try {
+        let args: bgrun.cli.Cli = cli.parse_self<bgrun.cli.Cli>()?
+        bgrun.cli.dispatch(move args)?
+    } catch {
+        cli.Usage { message, usage, code, kind } => cli.report(cli.Usage {
+            message,
+            usage,
+            code,
+            kind,
+        }),
+        bgrun.cli.CliError { message } => {
+            std.sys.Stdio.eprintln("error: ${message}")
+            1
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("error: ${bgrun.cli.io_kind_text(kind)}: ${path}")
+            1
+        },
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("error: invalid JSON from the daemon")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: malformed text")
+            1
+        },
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("error: operating system call failed")
+            1
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+/// Runs the parsed command.
+pub fn dispatch(move args: bgrun.cli.Cli) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Poll, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let root_json: bool = args.globals.json
+    let root_interactive: bool = args.globals.interactive
+    match args.command {
+        .Default => {
+            if root_interactive {
+                return bgrun.cli.run_tui_cmd()?
+            } else {
+                bgrun.cli.print_help()?
+            }
+        },
+        .Run { globals, options } => bgrun.cli.run_cmd(move options, (globals.json || root_json))?,
+        .Tui { .. } => return bgrun.cli.run_tui_cmd()?,
+        .List { globals, workspace } => bgrun.cli.list_cmd(workspace, (globals.json || root_json))?,
+        .Status { globals, id, name } => {
+            let target: str = bgrun.cli.require_id(id, name, "status")?
+            bgrun.cli.status_cmd(target, (globals.json || root_json))?
+        },
+        .Kill { globals, id, name, workspace, force } => {
+            let target: Option<str> = match (id, name) {
+                (.Some(_), .Some(_)) => fail bgrun.cli.CliError { message: "kill: specify either a positional ID or --name, not both" },
+                (.Some(value), .None) => .Some(value.clone()),
+                (.None, .Some(value)) => .Some(value.clone()),
+                (.None, .None) => Option.None,
+            }
+            bgrun.cli.kill_cmd(target, workspace, force, (globals.json || root_json))?
+        },
+        .Stop { globals, id, timeout } => bgrun.cli.stop_cmd(id, timeout, (globals.json || root_json))?,
+        .Restart { globals, id, timeout } => bgrun.cli.restart_cmd(id, timeout, (globals.json || root_json))?,
+        .Wait { globals, id, timeout } => bgrun.cli.wait_cmd(id, timeout, (globals.json || root_json))?,
+        .Tail { globals, id, name, lines, digest, level, stream, strip_ansi, follow, filter_regex } => {
+            let target: str = bgrun.cli.require_id(id, name, "tail")?
+            bgrun.cli.tail_cmd(target, lines, digest, level, stream, strip_ansi, follow, filter_regex, (globals.json || root_json))?
+        },
+        .Diff { globals, id, name, lines, stream, strip_ansi, filter_regex } => {
+            let target: str = bgrun.cli.require_id(id, name, "diff")?
+            bgrun.cli.diff_cmd(target, lines, stream, strip_ansi, filter_regex, (globals.json || root_json))?
+        },
+        .Export { globals, id, name, file, lines, level, stream, strip_ansi, filter_regex, since } => {
+            let target: str = bgrun.cli.require_id(id, name, "export")?
+            bgrun.cli.export_cmd(target, file, lines, level, stream, strip_ansi, filter_regex, since, (globals.json || root_json))?
+        },
+        .RunGroup { globals, names } => bgrun.cli.run_group_cmd(names, (globals.json || root_json))?,
+        .Send { globals, id, data, newline, enter } => bgrun.cli.send_cmd(id, data, newline, enter, (globals.json || root_json))?,
+        .Stats { globals, id } => bgrun.cli.stats_cmd(id, (globals.json || root_json))?,
+        .Expect { globals, id, pattern, regex, timeout } => bgrun.cli.expect_cmd(id, pattern, regex, timeout, (globals.json || root_json))?,
+        .Attach { id, .. } => bgrun.cli.attach_cmd(id)?,
+        .Schema { globals, command } => bgrun.cli.schema_cmd(command)?,
+        .Completions { globals, active_ids, workspaces, shell, man } => bgrun.cli.completions_cmd(active_ids, workspaces, shell, man, (globals.json || root_json))?,
+        .Screen { globals, id, lines, strip_ansi } => bgrun.cli.screen_cmd(id, lines, strip_ansi, (globals.json || root_json))?,
+        .Clean { globals, workspace, force } => bgrun.cli.clean_cmd(workspace, force, (globals.json || root_json))?,
+        .Skill { command, .. } => bgrun.cli.skill_cmd(command)?,
+        .Mcp { .. } => bgrun.cli.mcp_cmd()?,
+        .Help { topic, .. } => bgrun.cli.print_topic_help(topic)?,
+    }
+    0
+}

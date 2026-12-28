@@ -1,0 +1,289 @@
+namespace bgrun.tui
+
+// ── daemon events ───────────────────────────────────────────────────────────
+
+/// Everything a background task reports back to the UI thread.
+pub enum DaemonEvent {
+    JobsUpdated(Vec<bgrun.proto.JobRecord>),
+    StatsUpdated { id: str, stats: bgrun.proto.ResourceStats },
+    /// Raw PTY bytes or rendered log text for the stage of job `id`.
+    Bytes { id: str, bytes: Vec<u8> },
+    StreamClosed { id: str },
+    DigestLoaded(bgrun.proto.LogDigest),
+    LogsLoaded(Vec<str>),
+    RunStarted(bgrun.proto.JobRecord),
+    Toast(str),
+    DaemonIdle,
+    Error(str),
+    Noop,
+}
+
+// ── poller ──────────────────────────────────────────────────────────────────
+
+/// Inputs the poller task reads each turn.
+pub struct PollCtl {
+    pub workspace: Option<str> = Option.None,
+    pub selected: Option<str> = Option.None,
+    pub poll_ms: u64 = 1000u64,
+}
+
+/// A change to `PollCtl`, sent by the UI thread.
+pub enum PollCmd {
+    Workspace(Option<str>),
+    Selected(Option<str>),
+    PollMs(u64),
+}
+
+/// Sends only the poller inputs that changed, updating `sent` to match.
+pub fn poll_delta(mut sent: PollCtl, workspace: Option<str>, selected: Option<str>, poll_ms: u64) -> Vec<PollCmd> {
+    let cmds: Vec<PollCmd> = Vec.new()
+    if !option_str_eq(sent.workspace, workspace) {
+        sent.workspace = workspace.clone()
+        cmds.push(PollCmd.Workspace(workspace.clone()))
+    }
+    if !option_str_eq(sent.selected, selected) {
+        sent.selected = selected.clone()
+        cmds.push(PollCmd.Selected(selected.clone()))
+    }
+    if sent.poll_ms != poll_ms {
+        sent.poll_ms = poll_ms
+        cmds.push(PollCmd.PollMs(poll_ms))
+    }
+    cmds
+}
+
+/// Applies every queued poll change.
+pub fn drain_poll_cmds(cmds: std.sync.Channel<PollCmd>, mut ctl: PollCtl) {
+    loop {
+        match cmds.try_recv() {
+            .Ok(cmd) => match cmd {
+                .Workspace(ws) => ctl.workspace = ws,
+                .Selected(sel) => ctl.selected = sel,
+                .PollMs(ms) => ctl.poll_ms = ms,
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+/// Sleeps `ms` in short slices so `stop` is noticed promptly. Cancellation of
+/// the enclosing scope is swallowed: the caller checks `stop` after.
+pub fn nap(ms: u64, stop: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    let left: u64 = ms
+    while left > 0u64 && stop.load(std.sync.Ordering.Acquire) == 0u64 {
+        let slice: u64 = if left > 50u64 { 50u64 } else { left }
+        let slept: bool = try {
+            std.tasks.sleep(std.time.millis(slice.to_i64()))?
+            true
+        } catch {
+            std.tasks.Cancelled { .. } => false,
+        }
+        if !slept {
+            return
+        }
+        left -= slice
+    }
+}
+
+/// Polls the job list (and the selected job's stats) forever, or until `stop`.
+///
+/// A missing daemon is expected after idle shutdown: it reports
+/// `DaemonIdle` and never autostarts it.
+pub fn poller(
+    socket: str,
+    tx: std.sync.Channel<DaemonEvent>,
+    cmds: std.sync.Channel<PollCmd>,
+    waker: terminal.Waker,
+    stop: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    let ctl: PollCtl = PollCtl {}
+    let counter: u64 = 0u64
+    while stop.load(std.sync.Ordering.Acquire) == 0u64 {
+        drain_poll_cmds(cmds, mut ctl)
+        counter += 1u64
+        let id: str = request_id("poll", counter, std.sys.Clock.now())
+        let fetched: Result<Vec<bgrun.proto.JobRecord>, RpcError> = try {
+            .Ok(list_jobs(socket, ctl.workspace, id)?)
+        } catch {
+            err => .Err(err),
+        }
+        match fetched {
+            .Ok(jobs) => {
+                let _ = tx.send(DaemonEvent.JobsUpdated(jobs))
+                let _ = waker.wake()
+            },
+            .Err(_) => {
+                let _ = tx.send(DaemonEvent.DaemonIdle)
+                let _ = waker.wake()
+                nap(ctl.poll_ms, stop)
+                continue
+            },
+        }
+        if ctl.selected is .Some(job) {
+            counter += 1u64
+            let sid: str = request_id("stats", counter, std.sys.Clock.now())
+            let measured: Result<bgrun.proto.ResourceStats, RpcError> = try {
+                .Ok(fetch_stats(socket, job, sid)?)
+            } catch {
+                err => .Err(err),
+            }
+            match measured {
+                .Ok(stats) => {
+                    let _ = tx.send(DaemonEvent.StatsUpdated { id: job.clone(), stats })
+                    let _ = waker.wake()
+                },
+                .Err(_) => (),
+            }
+        }
+        nap(ctl.poll_ms, stop)
+    }
+}
+
+// ── executor ───────────────────────────────────────────────────────────────
+
+/// One-shot daemon commands the UI asks for without ever blocking itself.
+pub enum ExecCommand {
+    Restart { id: str },
+    Stop { id: str },
+    Kill { id: str },
+    Clean { workspace: Option<str> },
+    Send { id: str, data: str },
+    Resize { id: str, cols: u16, rows: u16 },
+    Digest { id: str },
+    Logs { id: str },
+    Export { id: str, path: str },
+    Run { cmdline: str, workspace: Option<str>, pty: bool },
+}
+
+/// Builds the `RunArgs` for a command line typed in the New job prompt.
+///
+/// The whole line goes through `sh -c` for shell syntax and multi-word
+/// commands; this keeps quoting and pipelines exact without a shell-word
+/// parser in the TUI.
+pub fn run_args(cmdline: str, workspace: Option<str>, pty: bool) -> bgrun.proto.RunArgs {
+    let cmd: Vec<str> = ["sh", "-c", cmdline.clone()]
+    bgrun.proto.RunArgs { cmd, workspace: workspace.clone(), pty }
+}
+
+/// The event for one daemon exchange: `ok` on success, the error text on failure.
+priv fn settled<T>(outcome: Result<T, RpcError>, ok: DaemonEvent) -> DaemonEvent {
+    match outcome {
+        .Ok(_) => ok,
+        .Err(err) => DaemonEvent.Error(err.message()),
+    }
+}
+
+/// `call` with its failure kept as a `Result` so callers can settle it.
+priv fn attempt(socket: str, id: str, command: bgrun.proto.Command) -> Result<str, RpcError> needs { std.sys.Unix, std.sys.Net } {
+    try {
+        .Ok(call(socket, id, command)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+/// Runs one queued command and reports its outcome as one event.
+pub fn run_exec(socket: str, cmd: ExecCommand, counter: u64, now: u64) -> DaemonEvent needs { std.sys.Unix, std.sys.Net } {
+    let id: str = request_id("exec", counter, now)
+    match cmd {
+        .Restart { id: job } => settled(attempt(socket, id, bgrun.proto.Command.Restart { id: job.clone(), timeout_ms: 10000u64 }), DaemonEvent.Toast("restarted")),
+        .Stop { id: job } => settled(attempt(socket, id, bgrun.proto.Command.Stop { id: job.clone(), timeout_ms: 10000u64 }), DaemonEvent.Toast("stopped")),
+        .Kill { id: job } => settled(attempt(socket, id, bgrun.proto.Command.Kill(bgrun.proto.KillArgs.by_id(job.clone()))), DaemonEvent.Toast("killed")),
+        .Clean { workspace } => {
+            let outcome: Result<str, RpcError> = attempt(socket, id, bgrun.proto.Command.Clean { workspace: workspace.clone() })
+            match outcome {
+                .Ok(line) => {
+                    let decoded: Result<bgrun.proto.CleanResult, RpcError> = try {
+                        .Ok(decode_data<bgrun.proto.CleanResult>(line)?)
+                    } catch {
+                        err => .Err(err),
+                    }
+                    match decoded {
+                        .Ok(result) => DaemonEvent.Toast("cleaned ${result.removed} job(s)"),
+                        .Err(err) => DaemonEvent.Error(err.message()),
+                    }
+                },
+                .Err(err) => DaemonEvent.Error(err.message()),
+            }
+        },
+        .Send { id: job, data } => settled(attempt(socket, id, bgrun.proto.Command.Send { id: job.clone(), data: data.clone() }), DaemonEvent.Noop),
+        .Resize { id: job, cols, rows } => settled(attempt(socket, id, bgrun.proto.Command.ResizePty { id: job.clone(), cols, rows }), DaemonEvent.Noop),
+        .Digest { id: job } => {
+            let outcome: Result<bgrun.proto.LogDigest, RpcError> = try {
+                .Ok(fetch_digest(socket, job, id)?)
+            } catch {
+                err => .Err(err),
+            }
+            match outcome {
+                .Ok(digest) => DaemonEvent.DigestLoaded(digest),
+                .Err(err) => DaemonEvent.Error(err.message()),
+            }
+        },
+        .Logs { id: job } => {
+            let outcome: Result<bgrun.proto.TailResult, RpcError> = try {
+                .Ok(tail_lines(socket, job, 200u64, id)?)
+            } catch {
+                err => .Err(err),
+            }
+            match outcome {
+                .Ok(result) => {
+                    let lines: Vec<str> = Vec.with_capacity<str>(result.lines.len())
+                    for i in 0..result.lines.len() {
+                        lines.push(result.lines[i].content.clone())
+                    }
+                    DaemonEvent.LogsLoaded(lines)
+                },
+                .Err(err) => DaemonEvent.Error(err.message()),
+            }
+        },
+        .Export { id: job, path } => {
+            let command: bgrun.proto.Command = bgrun.proto.Command.Export {
+                id: job.clone(),
+                path: path.clone(),
+                lines: .None,
+                level: .None,
+                stream: .None,
+                strip_ansi: false,
+                filter_regex: .None,
+                since_ms: .None,
+            }
+            settled(attempt(socket, id, command), DaemonEvent.Toast("exported to ${path}"))
+        },
+        .Run { cmdline, workspace, pty } => {
+            let args: bgrun.proto.RunArgs = run_args(cmdline, workspace, pty)
+            let outcome: Result<bgrun.proto.JobRecord, RpcError> = try {
+                let line: str = call(socket, id, bgrun.proto.Command.Run(args))?
+                .Ok(decode_data<bgrun.proto.JobRecord>(line)?)
+            } catch {
+                err => .Err(err),
+            }
+            match outcome {
+                .Ok(record) => DaemonEvent.RunStarted(record),
+                .Err(err) => DaemonEvent.Error(err.message()),
+            }
+        },
+    }
+}
+
+/// Executes queued commands forever, or until `stop`.
+pub fn executor(
+    socket: str,
+    cmds: std.sync.Channel<ExecCommand>,
+    tx: std.sync.Channel<DaemonEvent>,
+    waker: terminal.Waker,
+    stop: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    let counter: u64 = 0u64
+    while stop.load(std.sync.Ordering.Acquire) == 0u64 {
+        match cmds.try_recv() {
+            .Ok(cmd) => {
+                counter += 1u64
+                let ev: DaemonEvent = run_exec(socket, cmd, counter, std.sys.Clock.now())
+                let _ = tx.send(move ev)
+                let _ = waker.wake()
+            },
+            .Err(.Empty) => nap(20u64, stop),
+            .Err(.Closed) => break,
+        }
+    }
+}

@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  blood:
+  build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -26,9 +26,8 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends clang lld
 
-      - name: Check, test, and build Blood port
+      - name: Check, test, and build
         run: |
-          cd blood
           ./build.sh
           blood lint
           target/bgrun --version

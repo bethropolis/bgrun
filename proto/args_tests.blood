@@ -1,0 +1,185 @@
+namespace bgrun.proto
+
+test "run args minimal encodes wire shape" {
+    let args: RunArgs = RunArgs.new(["echo", "hi"])
+    assert args.encode() == "{\"cmd\":[\"echo\",\"hi\"],\"name\":null,\"workspace\":null,\"readiness\":null,\"restart\":null,\"sandbox\":false,\"pty\":false,\"max_runtime_ms\":null,\"env\":{}}"
+}
+
+test "run args decodes missing fields to defaults" {
+    let args: RunArgs = RunArgs.decode("{\"cmd\":[\"x\"]}")?
+    assert args.cmd.len() == 1u64
+    assert args.name == Option.None
+    assert args.workspace == Option.None
+    assert args.readiness == Option.None
+    assert args.restart == Option.None
+    assert args.max_retries == Option.None
+    assert args.sandbox == false
+    assert args.pty == false
+    assert args.max_runtime_ms == Option.None
+    assert args.env.len() == 0u64
+    assert args.after == Option.None
+}
+
+test "run args full round trip" {
+    let env: std.Map<str, str> = std.Map.new()
+    env.insert("A", "1")
+    env.insert("B", "two")
+    let args: RunArgs = RunArgs {
+        cmd: ["serve", "--port", "0"],
+        name: .Some("api"),
+        workspace: .Some("acme"),
+        readiness: .Some(ReadinessStrategy.TcpPort(3000)),
+        restart: .Some(RestartPolicy.OnCrash { backoff_ms: 2000 }),
+        max_retries: .Some(3),
+        log_max_size: .Some(1048576),
+        log_keep: .Some(2),
+        memory_max: .Some(1073741824),
+        cpu_quota: .Some(50),
+        pids_max: .Some(64),
+        sandbox: true,
+        pty: true,
+        max_runtime_ms: .Some(60000),
+        env: env,
+        after: .Some("db"),
+        cwd: .Some("/srv"),
+        pty_cols: .Some(120),
+        pty_rows: .Some(40),
+        max_rss_mb: .Some(512),
+        allocate_port: .Some("PORT"),
+        health_check: .Some(ReadinessStrategy.HttpPoll("http://x/health")),
+        health_interval_secs: .Some(5),
+        health_threshold: .Some(2),
+    }
+    let text: str = args.encode()
+    let back: RunArgs = RunArgs.decode(text)?
+    assert back == args
+}
+
+test "run args builders configure fields" {
+    let args: RunArgs = RunArgs.new(["x"])
+        .with_name("job")
+        .with_workspace("ws")
+        .with_env("A", "1")
+        .with_env("B", "2")
+        .with_cwd("/tmp")
+        .with_sandbox()
+        .with_pty()
+        .with_max_runtime_ms(10)
+        .with_allocate_port("PORT")
+        .with_readiness(ReadinessStrategy.FileExists("/tmp/ok"))
+        .with_restart(RestartPolicy.Always { backoff_ms: 1 })
+    assert args.name == Option.Some("job")
+    assert args.workspace == Option.Some("ws")
+    assert args.env.len() == 2u64
+    assert args.cwd == Option.Some("/tmp")
+    assert args.sandbox
+    assert args.pty
+    assert args.max_runtime_ms == Option.Some(10u64)
+    assert args.allocate_port == Option.Some("PORT")
+    assert args.readiness == Option.Some(ReadinessStrategy.FileExists("/tmp/ok"))
+    assert args.restart == Option.Some(RestartPolicy.Always { backoff_ms: 1 })
+}
+
+test "run args env map round trips" {
+    let env: std.Map<str, str> = std.Map.new()
+    env.insert("PATH", "/bin")
+    let args: RunArgs = RunArgs.new(["x"]).with_env_map(env)
+    let back: RunArgs = RunArgs.decode(args.encode())?
+    assert back.env.len() == 1u64
+    assert back.env.get_view("PATH") is .Some { .. }
+}
+
+test "run args rejects missing cmd" {
+    let failed = try {
+        let _: RunArgs = RunArgs.decode("{\"name\":\"x\"}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "run args rejects wrong field type" {
+    let failed = try {
+        let _: RunArgs = RunArgs.decode("{\"cmd\":[\"x\"],\"name\":7}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "run args rejects malformed json" {
+    let failed = try {
+        let _: RunArgs = RunArgs.decode("{\"cmd\":")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "kill args encodes explicit nulls" {
+    assert KillArgs.all().encode() == "{\"id\":null,\"workspace\":null}"
+    assert KillArgs.by_id("j").encode() == "{\"id\":\"j\",\"workspace\":null}"
+    assert KillArgs.by_workspace("w").encode() == "{\"id\":null,\"workspace\":\"w\"}"
+}
+
+test "kill args round trips" {
+    let args: KillArgs = KillArgs.by_id("j")
+    let back: KillArgs = KillArgs.decode(args.encode())?
+    assert back == args
+}
+
+test "tail args defaults match contract" {
+    let args: TailArgs = TailArgs.new("j")
+    assert args.lines == 50u64
+    assert args.digest == false
+    assert args.level == Option.None
+    assert args.strip_ansi == false
+    assert args.stream == Option.None
+    assert args.cursor == Option.None
+    assert args.follow == false
+    assert args.filter_regex == Option.None
+    assert args.encode() == "{\"id\":\"j\",\"lines\":50,\"digest\":false,\"level\":null,\"strip_ansi\":false,\"follow\":false}"
+}
+
+test "tail args decodes defaults and explicit values" {
+    let args: TailArgs = TailArgs.decode("{\"id\":\"j\"}")?
+    assert args.lines == 50u64
+    assert args.level == Option.None
+    let args2: TailArgs = TailArgs.decode("{\"id\":\"j\",\"lines\":5,\"level\":\"warn\",\"stream\":\"stderr\",\"cursor\":9,\"follow\":true,\"digest\":true,\"strip_ansi\":true,\"filter_regex\":\"x\"}")?
+    assert args2.lines == 5u64
+    assert args2.level == Option.Some("warn")
+    assert args2.stream == Option.Some("stderr")
+    assert args2.cursor == Option.Some(9u64)
+    assert args2.follow
+    assert args2.digest
+    assert args2.strip_ansi
+    assert args2.filter_regex == Option.Some("x")
+}
+
+test "tail args full encoding order" {
+    let args: TailArgs = TailArgs.new("j")
+        .with_lines(10)
+        .digesting()
+        .with_level("error")
+        .stripping_ansi()
+        .with_stream("stdout")
+        .with_cursor(42)
+        .following()
+        .with_filter("err")
+    assert args.encode() == "{\"id\":\"j\",\"lines\":10,\"digest\":true,\"level\":\"error\",\"strip_ansi\":true,\"stream\":\"stdout\",\"cursor\":42,\"follow\":true,\"filter_regex\":\"err\"}"
+    let back: TailArgs = TailArgs.decode(args.encode())?
+    assert back == args
+}
+
+test "tail args rejects missing id" {
+    let failed = try {
+        let _: TailArgs = TailArgs.decode("{\"lines\":1}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}

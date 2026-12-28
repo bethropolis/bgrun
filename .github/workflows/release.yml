@@ -17,11 +17,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      # GoReleaser's rust builder is used only as an artifact adapter for the
-      # Blood binaries; it still registers the declared targets via rustup.
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
       - name: Install Blood toolchain
         run: |
           curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.19/tools/install/install.sh -o /tmp/blood-install.sh
@@ -36,9 +31,8 @@ jobs:
             gcc-aarch64-linux-gnu libc6-arm64-cross libc6-dev-arm64-cross \
             linux-libc-dev-arm64-cross file
 
-      - name: Test Blood port
+      - name: Test bgrun
         run: |
-          cd blood
           blood pkg fetch
           blood check
           blood test

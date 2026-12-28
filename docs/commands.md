@@ -58,7 +58,7 @@ Short flags: `-n` (`--name`), `-w` (`--workspace`), `-r` (`--ready-when`), `-e` 
 
 ```bash
 bgrun run -n server -r "listening on" --wait --wait-timeout 30s "npm run dev"
-bgrun run -n worker -e QUEUE=jobs -e RUST_LOG=debug -C ./worker --replace "python worker.py"
+bgrun run -n worker -e QUEUE=jobs -e LOG_LEVEL=debug -C ./worker --replace "python worker.py"
 ```
 
 **Examples**

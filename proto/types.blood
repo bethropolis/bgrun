@@ -1,0 +1,206 @@
+namespace bgrun.proto
+
+/// The state of a managed job process.
+///
+/// Encoded as the lowercase name: `"starting"`, `"running"`, `"ready"`,
+/// `"exited"`, `"crashed"`, `"killed"`.
+@derive(std.Json, std.Eq, Copy)
+@std.Json(rename_all: "lowercase")
+pub enum JobState {
+    Starting,
+    Running,
+    Ready,
+    Exited,
+    Crashed,
+    Killed,
+}
+
+/// The lowercase wire text of `state`, also used for human output.
+pub fn JobState.text(state: JobState) -> str {
+    match state {
+        .Starting => "starting",
+        .Running => "running",
+        .Ready => "ready",
+        .Exited => "exited",
+        .Crashed => "crashed",
+        .Killed => "killed",
+    }
+}
+
+/// Whether a job in `state` may still be running.
+pub fn JobState.is_alive(state: JobState) -> bool {
+    match state {
+        .Starting | .Running | .Ready => true,
+        .Exited | .Crashed | .Killed => false,
+    }
+}
+
+/// Strategy for detecting when a job is ready to serve traffic.
+///
+/// Uses serde's externally tagged shape with a bare payload:
+/// - `{"log_pattern":"sub"}`
+/// - `{"log_pattern_regex":"pat"}`
+/// - `{"http_poll":"url"}`
+/// - `{"tcp_port":3000}`
+/// - `{"file_exists":"path"}`
+///
+/// The standard derive would wrap tuple payloads as `{"LogPattern":{"0":"sub"}}`,
+/// so the codec is written by hand.
+@derive(std.Eq)
+pub enum ReadinessStrategy {
+    LogPattern(str),
+    LogPatternRegex(str),
+    HttpPoll(str),
+    TcpPort(u16),
+    FileExists(str),
+}
+
+/// The wire tag of `strategy`.
+pub fn ReadinessStrategy.tag(strategy: ReadinessStrategy) -> str {
+    match strategy {
+        .LogPattern(_) => "log_pattern",
+        .LogPatternRegex(_) => "log_pattern_regex",
+        .HttpPoll(_) => "http_poll",
+        .TcpPort(_) => "tcp_port",
+        .FileExists(_) => "file_exists",
+    }
+}
+
+/// Whether this strategy polls an address instead of watching logs/files.
+pub fn ReadinessStrategy.is_probe(strategy: ReadinessStrategy) -> bool {
+    match strategy {
+        .HttpPoll(_) | .TcpPort(_) => true,
+        .LogPattern(_) | .LogPatternRegex(_) | .FileExists(_) => false,
+    }
+}
+
+/// Builds the one-member object `{ tag: payload }`.
+priv fn readiness_tagged(tag: str, payload: std.json.Value) -> std.json.Value {
+    let member = std.json.object()
+    member.push(tag, payload)
+    member.finish()
+}
+
+/// Fails with a `Bad` naming `tag` and what it wanted instead.
+priv fn readiness_bad_payload(tag: str, expected: str) -> std.json.Bad {
+    std.json.Bad {
+        at: 0,
+        field: .Some(tag.clone()),
+        expected: "`${tag}` to hold ${expected}",
+        found: .Other,
+    }
+}
+
+/// Reads the payload of `tag` as a string.
+priv fn readiness_payload_str(tag: str, payload: std.json.Value) -> str fails { std.json.Bad } {
+    match payload.as_str() {
+        .Some(text) => text,
+        .None => fail readiness_bad_payload(tag, "a string"),
+    }
+}
+
+/// Converts one decoded JSON value into a `ReadinessStrategy`.
+pub fn ReadinessStrategy.from_value(value: std.json.Value) -> ReadinessStrategy fails { std.json.Bad } {
+    match value {
+        .Object { keys, values } => {
+            if keys.len() != 1 || values.len() != 1 {
+                fail std.json.Bad {
+                    at: 0,
+                    field: .None,
+                    expected: "one ReadinessStrategy variant",
+                    found: .Open,
+                }
+            }
+            let tag: str = keys.get(0).clone()
+            let payload: std.json.Value = values.get(0).clone()
+            if tag == "log_pattern" {
+                return .LogPattern(readiness_payload_str(tag, payload)?)
+            }
+            if tag == "log_pattern_regex" {
+                return .LogPatternRegex(readiness_payload_str(tag, payload)?)
+            }
+            if tag == "http_poll" {
+                return .HttpPoll(readiness_payload_str(tag, payload)?)
+            }
+            if tag == "file_exists" {
+                return .FileExists(readiness_payload_str(tag, payload)?)
+            }
+            if tag == "tcp_port" {
+                match payload.as_u64() {
+                    .Some(port) if port <= std.u16.MAX.to_u64() => return .TcpPort(port.to_u16()),
+                    _ => fail readiness_bad_payload(tag, "a u16 port"),
+                }
+            }
+            fail std.json.Bad {
+                at: 0,
+                field: .Some(tag),
+                expected: "a ReadinessStrategy variant",
+                found: .Str,
+            }
+        }
+        _ => fail std.json.Bad {
+            at: 0,
+            field: .None,
+            expected: "an externally tagged ReadinessStrategy object",
+            found: .Other,
+        },
+    }
+}
+
+impl std.Json for ReadinessStrategy {
+    fn to_json(strategy: Self, mut out: [u8], mut at: u64) {
+        let value: std.json.Value = match strategy {
+            .LogPattern(pattern) => readiness_tagged("log_pattern", std.json.Value.Str { value: pattern.clone() }),
+            .LogPatternRegex(pattern) => readiness_tagged("log_pattern_regex", std.json.Value.Str { value: pattern.clone() }),
+            .HttpPoll(url) => readiness_tagged("http_poll", std.json.Value.Str { value: url.clone() }),
+            .TcpPort(port) => readiness_tagged("tcp_port", std.json.Value.from_u64(port.to_u64())),
+            .FileExists(path) => readiness_tagged("file_exists", std.json.Value.Str { value: path.clone() }),
+        }
+        std.Json.to_json(value, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ReadinessStrategy fails { std.json.Bad } {
+        std.Json.from_json_at<ReadinessStrategy>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ReadinessStrategy fails { std.json.Bad } {
+        let value: std.json.Value = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        ReadinessStrategy.from_value(value)?
+    }
+    fn absent() -> ReadinessStrategy fails { std.json.Bad } {
+        fail std.json.Bad {
+            at: 0,
+            field: .None,
+            expected: "a ReadinessStrategy",
+            found: .Missing,
+        }
+    }
+}
+
+/// Policy for restarting a job after it exits.
+///
+/// - `Never`: never restart, even on crash.
+/// - `OnCrash`: restart only when the job lands in `Crashed`.
+/// - `OnFailure`: like `OnCrash`, plus restart when the job exits cleanly
+///   without ever becoming `Ready`.
+/// - `Always`: restart on any terminal state except `Killed`.
+///
+/// Encoded as `"Never"` or `{"OnCrash":{"backoff_ms":2000}}`.
+@derive(std.Json, std.Eq, Copy)
+pub enum RestartPolicy {
+    Never,
+    OnCrash { backoff_ms: u64 },
+    OnFailure { backoff_ms: u64 },
+    Always { backoff_ms: u64 },
+}
+
+/// The delay before a restart, or `.None` for `Never`.
+pub fn RestartPolicy.backoff_ms(policy: RestartPolicy) -> Option<u64> {
+    match policy {
+        .Never => .None,
+        .OnCrash { backoff_ms } | .OnFailure { backoff_ms } | .Always { backoff_ms } => .Some(backoff_ms),
+    }
+}
+
+/// Whether this policy can restart a job at all.
+pub fn RestartPolicy.restarts(policy: RestartPolicy) -> bool {
+    RestartPolicy.backoff_ms(policy) is .Some { .. }
+}

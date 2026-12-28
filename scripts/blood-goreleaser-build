@@ -1,11 +1,11 @@
 #!/bin/sh
-# GoReleaser build adapter for the Blood implementation of bgrun.
+# GoReleaser build adapter for bgrun.
 #
-# GoReleaser OSS has no custom/prebuilt builder, so the builds in
-# .goreleaser.yaml use the Rust builder with this script as their `tool`. It
-# receives cargo-shaped arguments (`build --target=<triple> --release
-# -p=<crate>`) and compiles the corresponding Blood entry instead, placing the
-# result where GoReleaser expects it: <repo>/target/<triple>/release/<binary>.
+# GoReleaser OSS has no custom/prebuilt builder. Its zig builder forwards to
+# this script as `tool` with arguments of the form:
+#   build -Dtarget=<zig-target> -p zig-out/<zig-target> --release -p=<package>
+# and copies zig-out/<zig-target>/bin/<binary> into dist. Compile the
+# corresponding Blood entry and place it there.
 set -eu
 
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -23,12 +23,12 @@ if [ -z "$blood_bin" ] || [ ! -x "$blood_bin" ]; then
     exit 1
 fi
 
-target=""
+zig_target=""
 entry=""
 binary=""
 for arg in "$@"; do
     case "$arg" in
-        --target=*) target=${arg#--target=} ;;
+        -Dtarget=*) zig_target=${arg#-Dtarget=} ;;
         -p=bgrun-cli|--package=bgrun-cli)
             entry=bgrun.cli.main
             binary=bgrun
@@ -40,12 +40,21 @@ for arg in "$@"; do
     esac
 done
 
-if [ -z "$target" ] || [ -z "$entry" ] || [ -z "$binary" ]; then
-    echo "blood-goreleaser-build: expected --target=<triple> and -p=bgrun-cli|bgrun-daemon" >&2
+if [ -z "$zig_target" ] || [ -z "$entry" ] || [ -z "$binary" ]; then
+    echo "blood-goreleaser-build: expected -Dtarget=<target> and -p=bgrun-cli|bgrun-daemon" >&2
     exit 1
 fi
 
-out_dir="$repo_root/target/$target/release"
+case "$zig_target" in
+    x86_64-linux) target="x86_64-unknown-linux-gnu" ;;
+    aarch64-linux) target="aarch64-unknown-linux-gnu" ;;
+    *)
+        echo "blood-goreleaser-build: unsupported target $zig_target" >&2
+        exit 1
+        ;;
+esac
+
+out_dir="$repo_root/zig-out/$zig_target/bin"
 mkdir -p "$out_dir"
 out="$out_dir/$binary"
 
@@ -109,7 +118,7 @@ EOF
         ;;
 esac
 
-cd "$repo_root/blood"
+cd "$repo_root"
 "$blood_bin" pkg fetch >/dev/null
 if [ -n "$extra_env" ]; then
     env BLOOD_OBJ_CACHE=0 "$extra_env" "$blood_bin" build --release --target "$target" "$entry" -o "$out"

@@ -37,8 +37,7 @@ The daemon auto-starts on the first tool call, same as the CLI.
   `kill`, `stop`, `restart`, `tail` (`digest:true` alone returns only the
   summary), `diff`, `wait`, `send`, `stats`, `run_group`, `expect`, `screen`,
   `clean`, plus plugin-only `watch` (opt an already-running job into
-  completion notifications). Same 64KB / 1000-line token budget as `bgrun mcp`
-  (`crates/bgrun-cli/src/mcp.rs`).
+  completion notifications). Same 64KB / 1000-line token budget as `bgrun mcp`.
 - **Skill** `bgrun` — synced copy of `docs/bgrun/SKILL.md`.
 - **Commands** `/bg-run`, `/bg-tail` — guidance wrappers that steer the
   agent toward the right tool.

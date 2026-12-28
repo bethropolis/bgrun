@@ -1,0 +1,114 @@
+namespace bgrun.tui
+
+/// What the keyboard is addressing.
+@derive(Copy)
+pub enum Mode {
+    /// Navigate the rail, view the stage, use single-key shortcuts.
+    Normal,
+    /// Keystrokes go to the selected job's PTY stdin.
+    PtyType { ctrl_p_pending: bool },
+    /// Fuzzy command palette.
+    Palette,
+    /// Single-line prompt overlay.
+    Prompt { kind: PromptKind },
+    /// Read-only modal overlay.
+    Overlay { kind: OverlayKind },
+}
+
+/// The prompt currently collecting input.
+@derive(std.Eq, std.Show, Copy)
+pub enum PromptKind {
+    NewJob,
+    ExportPath,
+    WorkspaceFilter,
+    LogSearch,
+}
+
+/// The modal overlay currently shown.
+@derive(std.Eq, std.Show, Copy)
+pub enum OverlayKind {
+    Digest,
+    LogsDiff,
+    Inspect,
+    Help,
+    Settings,
+}
+
+/// One entry of the command palette.
+@derive(std.Eq, std.Show, Copy)
+pub enum PaletteAction {
+    ViewDigest,
+    SearchLogs,
+    InspectJob,
+    ExportLog,
+    NewJob,
+    FilterWorkspace,
+    RestartJob,
+    StopJob,
+    KillJob,
+    CleanTerminated,
+    ToggleSidebar,
+    Settings,
+}
+
+/// A labelled palette action.
+pub struct PaletteEntry {
+    pub label: str,
+    pub action: PaletteAction,
+}
+
+/// Every palette action, in display order.
+pub fn palette_items() -> Vec<PaletteEntry> {
+    let items: Vec<PaletteEntry> = Vec.with_capacity<PaletteEntry>(12u64)
+    items.push(PaletteEntry { label: "View digest", action: .ViewDigest })
+    items.push(PaletteEntry { label: "Search logs", action: .SearchLogs })
+    items.push(PaletteEntry { label: "Inspect job", action: .InspectJob })
+    items.push(PaletteEntry { label: "Export log", action: .ExportLog })
+    items.push(PaletteEntry { label: "New job", action: .NewJob })
+    items.push(PaletteEntry { label: "Filter workspace", action: .FilterWorkspace })
+    items.push(PaletteEntry { label: "Restart job", action: .RestartJob })
+    items.push(PaletteEntry { label: "Stop job", action: .StopJob })
+    items.push(PaletteEntry { label: "Kill job", action: .KillJob })
+    items.push(PaletteEntry { label: "Clean terminated", action: .CleanTerminated })
+    items.push(PaletteEntry { label: "Toggle sidebar", action: .ToggleSidebar })
+    items.push(PaletteEntry { label: "Settings", action: .Settings })
+    items
+}
+
+/// The shortest unique-looking id prefix shown in the rail and headers.
+pub fn short_id(id: str) -> str {
+    if id.len() > 8u64 {
+        id[0u64..8u64].clone()
+    } else {
+        id.clone()
+    }
+}
+
+/// The rail tag for a job: allocated port, restart marker, or pipe mode.
+pub fn compact_tag(job: bgrun.proto.JobRecord) -> Option<str> {
+    match job.allocated_port {
+        .Some(port) => return .Some(":${port}"),
+        .None => (),
+    }
+    match job.restart {
+        .Some(_) => {
+            return .Some(match job.max_retries {
+                .Some(retries) => "↻${retries}",
+                .None => "↻",
+            })
+        }
+        .None => (),
+    }
+    if !job.pty {
+        return .Some("pipe")
+    }
+    .None
+}
+
+/// The rail/header display name: the job name, or a short id.
+pub fn job_label(job: bgrun.proto.JobRecord) -> str {
+    match job.name {
+        .Some(name) => name.clone(),
+        .None => short_id(job.id),
+    }
+}

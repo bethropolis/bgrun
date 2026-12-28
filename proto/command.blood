@@ -1,0 +1,368 @@
+namespace bgrun.proto
+
+/// All commands the daemon can handle.
+///
+/// On the wire every command is the
+/// adjacently tagged object
+///
+///     {"command":"Run","args":{ ...RunArgs... }}
+///     {"command":"Status","args":{"id":"job"}}
+///
+/// and a request adds the id in front:
+///
+///     {"id":"req","command":"Run","args":{ ... }}
+///
+/// Requests use the `Request` type below.
+@derive(std.Eq)
+pub enum Command {
+    Run(RunArgs),
+    Status { id: str },
+    List { workspace: Option<str> },
+    Kill(KillArgs),
+    Stop { id: str, timeout_ms: u64 },
+    Restart { id: str, timeout_ms: u64 },
+    Tail(TailArgs),
+    Diff {
+        id: str,
+        lines: Option<u64>,
+        strip_ansi: bool,
+        stream: Option<str>,
+        filter_regex: Option<str>,
+    },
+    Wait { id: str, timeout_ms: u64 },
+    Send { id: str, data: str },
+    Stats { id: str },
+    RunGroup { jobs: Vec<RunArgs> },
+    Expect { id: str, pattern: str, is_regex: bool, timeout_ms: u64 },
+    Attach { id: str, replay: bool },
+    ResizePty { id: str, cols: u16, rows: u16 },
+    Clean { workspace: Option<str> },
+    StreamLogs {
+        id: str,
+        cursor: Option<u64>,
+        level: Option<str>,
+        filter_regex: Option<str>,
+    },
+    Screen { id: str, lines: u64, strip_ansi: bool },
+    Export {
+        id: str,
+        path: str,
+        lines: Option<u64>,
+        level: Option<str>,
+        stream: Option<str>,
+        strip_ansi: bool,
+        filter_regex: Option<str>,
+        since_ms: Option<u64>,
+    },
+}
+
+/// A request sent from CLI to daemon: an id plus one command.
+@derive(std.Eq)
+pub struct Request {
+    pub id: str,
+    pub command: Command,
+}
+
+pub fn Request.new(move id: str, move command: Command) -> Request {
+    Request { id, command }
+}
+
+// --- payload structs: one per Command variant, in wire field order ----------
+
+@derive(std.Json, std.Eq)
+priv struct StatusArgs {
+    pub id: str,
+}
+
+@derive(std.Json, std.Eq)
+priv struct ListArgs {
+    pub workspace: Option<str> = Option.None,
+}
+
+@derive(std.Json, std.Eq)
+priv struct StopArgs {
+    pub id: str,
+    pub timeout_ms: u64,
+}
+
+@derive(std.Json, std.Eq)
+priv struct RestartArgs {
+    pub id: str,
+    pub timeout_ms: u64,
+}
+
+@derive(std.Json, std.Eq)
+priv struct DiffArgs {
+    pub id: str,
+    pub lines: Option<u64> = Option.None,
+    pub strip_ansi: bool = false,
+    @std.Json(omit_empty)
+    pub stream: Option<str> = Option.None,
+    @std.Json(omit_empty)
+    pub filter_regex: Option<str> = Option.None,
+}
+
+@derive(std.Json, std.Eq)
+priv struct WaitArgs {
+    pub id: str,
+    pub timeout_ms: u64,
+}
+
+@derive(std.Json, std.Eq)
+priv struct SendArgs {
+    pub id: str,
+    pub data: str,
+}
+
+@derive(std.Json, std.Eq)
+priv struct StatsArgs {
+    pub id: str,
+}
+
+@derive(std.Json, std.Eq)
+priv struct RunGroupArgs {
+    pub jobs: Vec<RunArgs>,
+}
+
+@derive(std.Json, std.Eq)
+priv struct ExpectArgs {
+    pub id: str,
+    pub pattern: str,
+    pub is_regex: bool,
+    pub timeout_ms: u64,
+}
+
+@derive(std.Json, std.Eq)
+priv struct AttachArgs {
+    pub id: str,
+    pub replay: bool = false,
+}
+
+@derive(std.Json, std.Eq)
+priv struct ResizePtyArgs {
+    pub id: str,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+@derive(std.Json, std.Eq)
+priv struct CleanArgs {
+    pub workspace: Option<str> = Option.None,
+}
+
+@derive(std.Json, std.Eq)
+priv struct StreamLogsArgs {
+    pub id: str,
+    @std.Json(omit_empty)
+    pub cursor: Option<u64> = Option.None,
+    @std.Json(omit_empty)
+    pub level: Option<str> = Option.None,
+    @std.Json(omit_empty)
+    pub filter_regex: Option<str> = Option.None,
+}
+
+@derive(std.Json, std.Eq)
+priv struct ScreenArgs {
+    pub id: str,
+    pub lines: u64,
+    pub strip_ansi: bool = false,
+}
+
+@derive(std.Json, std.Eq)
+priv struct ExportArgs {
+    pub id: str,
+    pub path: str,
+    pub lines: Option<u64> = Option.None,
+    pub level: Option<str> = Option.None,
+    pub stream: Option<str> = Option.None,
+    pub strip_ansi: bool = false,
+    pub filter_regex: Option<str> = Option.None,
+    pub since_ms: Option<u64> = Option.None,
+}
+
+// --- the wire mirror --------------------------------------------------------
+
+/// The exact adjacent-tagged wire shape. Every variant carries one `args`
+/// field so the encoding is uniformly `{"command":Name,"args":...}`; a tuple
+/// variant on the public enum would otherwise become `"0"`-keyed.
+@derive(std.Json)
+@std.Json(tag: "command")
+priv enum CommandWire {
+    Run { args: RunArgs },
+    Status { args: StatusArgs },
+    List { args: ListArgs },
+    Kill { args: KillArgs },
+    Stop { args: StopArgs },
+    Restart { args: RestartArgs },
+    Tail { args: TailArgs },
+    Diff { args: DiffArgs },
+    Wait { args: WaitArgs },
+    Send { args: SendArgs },
+    Stats { args: StatsArgs },
+    RunGroup { args: RunGroupArgs },
+    Expect { args: ExpectArgs },
+    Attach { args: AttachArgs },
+    ResizePty { args: ResizePtyArgs },
+    Clean { args: CleanArgs },
+    StreamLogs { args: StreamLogsArgs },
+    Screen { args: ScreenArgs },
+    Export { args: ExportArgs },
+}
+
+priv fn command_to_wire(move command: Command) -> CommandWire {
+    match move command {
+        .Run(args) => CommandWire.Run { args },
+        .Status { id } => CommandWire.Status { args: StatusArgs { id } },
+        .List { workspace } => CommandWire.List { args: ListArgs { workspace } },
+        .Kill(args) => CommandWire.Kill { args },
+        .Stop { id, timeout_ms } => CommandWire.Stop { args: StopArgs { id, timeout_ms } },
+        .Restart { id, timeout_ms } => CommandWire.Restart { args: RestartArgs { id, timeout_ms } },
+        .Tail(args) => CommandWire.Tail { args },
+        .Diff { id, lines, strip_ansi, stream, filter_regex } => CommandWire.Diff {
+            args: DiffArgs { id, lines, strip_ansi, stream, filter_regex },
+        },
+        .Wait { id, timeout_ms } => CommandWire.Wait { args: WaitArgs { id, timeout_ms } },
+        .Send { id, data } => CommandWire.Send { args: SendArgs { id, data } },
+        .Stats { id } => CommandWire.Stats { args: StatsArgs { id } },
+        .RunGroup { jobs } => CommandWire.RunGroup { args: RunGroupArgs { jobs } },
+        .Expect { id, pattern, is_regex, timeout_ms } => CommandWire.Expect {
+            args: ExpectArgs { id, pattern, is_regex, timeout_ms },
+        },
+        .Attach { id, replay } => CommandWire.Attach { args: AttachArgs { id, replay } },
+        .ResizePty { id, cols, rows } => CommandWire.ResizePty { args: ResizePtyArgs { id, cols, rows } },
+        .Clean { workspace } => CommandWire.Clean { args: CleanArgs { workspace } },
+        .StreamLogs { id, cursor, level, filter_regex } => CommandWire.StreamLogs {
+            args: StreamLogsArgs { id, cursor, level, filter_regex },
+        },
+        .Screen { id, lines, strip_ansi } => CommandWire.Screen {
+            args: ScreenArgs { id, lines, strip_ansi },
+        },
+        .Export { id, path, lines, level, stream, strip_ansi, filter_regex, since_ms } => CommandWire.Export {
+            args: ExportArgs {
+                id,
+                path,
+                lines,
+                level,
+                stream,
+                strip_ansi,
+                filter_regex,
+                since_ms,
+            },
+        },
+    }
+}
+
+priv fn command_from_wire(move wire: CommandWire) -> Command {
+    match move wire {
+        .Run { args } => Command.Run(args),
+        .Status { args } => Command.Status { id: args.id },
+        .List { args } => Command.List { workspace: args.workspace },
+        .Kill { args } => Command.Kill(args),
+        .Stop { args } => Command.Stop { id: args.id, timeout_ms: args.timeout_ms },
+        .Restart { args } => Command.Restart { id: args.id, timeout_ms: args.timeout_ms },
+        .Tail { args } => Command.Tail(args),
+        .Diff { args } => Command.Diff {
+            id: args.id,
+            lines: args.lines,
+            strip_ansi: args.strip_ansi,
+            stream: args.stream,
+            filter_regex: args.filter_regex,
+        },
+        .Wait { args } => Command.Wait { id: args.id, timeout_ms: args.timeout_ms },
+        .Send { args } => Command.Send { id: args.id, data: args.data },
+        .Stats { args } => Command.Stats { id: args.id },
+        .RunGroup { args } => Command.RunGroup { jobs: args.jobs },
+        .Expect { args } => Command.Expect {
+            id: args.id,
+            pattern: args.pattern,
+            is_regex: args.is_regex,
+            timeout_ms: args.timeout_ms,
+        },
+        .Attach { args } => Command.Attach { id: args.id, replay: args.replay },
+        .ResizePty { args } => Command.ResizePty { id: args.id, cols: args.cols, rows: args.rows },
+        .Clean { args } => Command.Clean { workspace: args.workspace },
+        .StreamLogs { args } => Command.StreamLogs {
+            id: args.id,
+            cursor: args.cursor,
+            level: args.level,
+            filter_regex: args.filter_regex,
+        },
+        .Screen { args } => Command.Screen { id: args.id, lines: args.lines, strip_ansi: args.strip_ansi },
+        .Export { args } => Command.Export {
+            id: args.id,
+            path: args.path,
+            lines: args.lines,
+            level: args.level,
+            stream: args.stream,
+            strip_ansi: args.strip_ansi,
+            filter_regex: args.filter_regex,
+            since_ms: args.since_ms,
+        },
+    }
+}
+
+/// Encodes `command` as `{"command":Name,"args":...}`.
+pub fn encode_command(command: Command) -> str {
+    std.json.encode(command_to_wire(command.clone()))
+}
+
+/// Decodes `{"command":Name,"args":...}` (an extra `id` member is ignored,
+/// so a whole request text also decodes).
+pub fn decode_command(text: str) -> Command fails { std.json.Bad } {
+    let wire: CommandWire = std.json.decode<CommandWire>(text)?
+    command_from_wire(move wire)
+}
+
+pub fn Command.encode(command: Command) -> str {
+    encode_command(command)
+}
+
+pub fn Command.decode(text: str) -> Command fails { std.json.Bad } {
+    decode_command(text)?
+}
+
+/// Reads member `key` of a decoded object, failing `Bad` when it is absent.
+priv fn request_member(value: std.json.Value, key: str) -> std.json.Value fails { std.json.Bad } {
+    match value.get_view(key) {
+        .Some(member) => member.to_owned(),
+        .None => fail std.json.Bad {
+            at: 0,
+            field: .Some(key.clone()),
+            expected: "a `${key}` member",
+            found: .Missing,
+        },
+    }
+}
+
+/// Encodes `request` as `{"id":...,"command":Name,"args":...}`.
+pub fn encode_request(request: Request) -> str {
+    let id: str = std.json.encode(request.id)
+    let wire: str = encode_command(request.command)
+    let stop: u64 = wire.len - 1
+    let body: str = wire[1..stop]
+    "{\"id\":${id},${body}}"
+}
+
+/// Decodes `{"id":...,"command":Name,"args":...}`.
+pub fn decode_request(text: str) -> Request fails { std.json.Bad } {
+    let envelope: std.json.Value = std.json.decode<std.json.Value>(text)?
+    let id: str = match request_member(envelope, "id")? {
+        .Str { value } => value,
+        _ => fail std.json.Bad {
+            at: 0,
+            field: .Some("id"),
+            expected: "a string request id",
+            found: .Str,
+        },
+    }
+    let command: Command = decode_command(text)?
+    Request { id, command }
+}
+
+pub fn Request.encode(request: Request) -> str {
+    encode_request(request)
+}
+
+pub fn Request.decode(text: str) -> Request fails { std.json.Bad } {
+    decode_request(text)?
+}

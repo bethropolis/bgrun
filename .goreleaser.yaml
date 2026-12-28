@@ -2,39 +2,33 @@ version: 2
 
 project_name: bgrun
 
-before:
-  hooks:
-    - rustup default stable
-
-# GoReleaser OSS has no custom builder, so the rust builder is used purely as
-# an artifact adapter: its `tool` compiles the Blood implementation under
-# blood/ for each target.
+# GoReleaser OSS has no custom/prebuilt builder. The zig builder is used only
+# as an artifact adapter: its `tool` compiles each Blood entry and writes the
+# result to zig-out/<target>/bin/<binary>.
 builds:
   - id: bgrun
-    builder: rust
+    builder: zig
     binary: bgrun
     dir: .
     tool: ./scripts/blood-goreleaser-build
-    command: build
     flags:
       - --release
       - -p=bgrun-cli
     targets:
-      - x86_64-unknown-linux-gnu
-      - aarch64-unknown-linux-gnu
+      - x86_64-linux
+      - aarch64-linux
 
   - id: bgrun-daemon
-    builder: rust
+    builder: zig
     binary: bgrun-daemon
     dir: .
     tool: ./scripts/blood-goreleaser-build
-    command: build
     flags:
       - --release
       - -p=bgrun-daemon
     targets:
-      - x86_64-unknown-linux-gnu
-      - aarch64-unknown-linux-gnu
+      - x86_64-linux
+      - aarch64-linux
 
 archives:
   - id: bgrun

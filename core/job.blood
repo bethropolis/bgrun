@@ -1,0 +1,301 @@
+namespace bgrun.core
+
+/// Errors from job bookkeeping.
+@derive(std.Eq, Copy)
+pub enum JobError {
+    /// The requested state change is not one the state machine allows.
+    InvalidTransition { from: bgrun.proto.JobState, to: bgrun.proto.JobState },
+}
+
+/// Human-readable text for `err`, matching the documented error text.
+pub fn JobError.message(err: JobError) -> str {
+    match err {
+        .InvalidTransition { from, to } => "invalid transition from ${bgrun.proto.JobState.text(from)} to ${bgrun.proto.JobState.text(to)}",
+    }
+}
+
+/// Whether `state` is a terminal state (no process can leave it alive).
+///
+/// The complement of `bgrun.proto.JobState.is_alive`, kept here so callers that
+/// classify persisted states do not have to negate at each site.
+pub fn is_terminal_state(state: bgrun.proto.JobState) -> bool {
+    !bgrun.proto.JobState.is_alive(state)
+}
+
+/// Whether the state machine allows `from -> to`.
+///
+/// Allowed transitions:
+/// - Starting -> Running, Ready, Exited, Crashed, Killed
+/// - Running -> Ready, Exited, Crashed, Killed
+/// - Ready -> Exited, Crashed, Killed
+///
+/// Every other pair (including a state to itself) is rejected.
+pub fn can_transition(from: bgrun.proto.JobState, to: bgrun.proto.JobState) -> bool {
+    match from {
+        .Starting => match to {
+            .Running | .Ready | .Exited | .Crashed | .Killed => true,
+            _ => false,
+        },
+        .Running => match to {
+            .Ready | .Exited | .Crashed | .Killed => true,
+            _ => false,
+        },
+        .Ready => match to {
+            .Exited | .Crashed | .Killed => true,
+            _ => false,
+        },
+        .Exited | .Crashed | .Killed => false,
+    }
+}
+
+/// A managed process tracked by the daemon.
+///
+/// The in-memory job model:
+/// - timestamps are RFC 3339 text (`started_at`, `ready_at`), because
+///   `bgrun.core` is pure and cannot read a clock;
+/// - `exit_code` is `i64`, the width `bgrun.proto.JobStatus` persists.
+///
+/// `Job.new` leaves `started_at` empty: the daemon stamps it (with
+/// `Job.with_started_at` or `Job.new_at`) once it has read the clock.
+pub struct Job {
+    pub id: str,
+    pub name: Option<str> = Option.None,
+    pub workspace: Option<str> = Option.None,
+    pub cmd: Vec<str>,
+    pub pid: Option<u32> = Option.None,
+    pub state: bgrun.proto.JobState = bgrun.proto.JobState.Starting,
+    pub started_at: str = "",
+    pub ready_at: Option<str> = Option.None,
+    pub exit_code: Option<i64> = Option.None,
+    pub restart_count: u32 = 0,
+    pub last_diff_cursor: u64 = 0,
+    pub last_diff_lines: u64 = 0,
+    pub consecutive_failures: u32 = 0,
+    pub readiness: Option<bgrun.proto.ReadinessStrategy> = Option.None,
+    pub restart: Option<bgrun.proto.RestartPolicy> = Option.None,
+    pub max_retries: Option<u32> = Option.None,
+    pub log_max_size: Option<u64> = Option.None,
+    pub log_keep: Option<u32> = Option.None,
+    pub memory_max: Option<u64> = Option.None,
+    pub cpu_quota: Option<u32> = Option.None,
+    pub pids_max: Option<u32> = Option.None,
+    pub sandbox: bool = false,
+    pub pty: bool = false,
+    pub max_runtime_ms: Option<u64> = Option.None,
+    pub max_rss_mb: Option<u64> = Option.None,
+    pub env: std.Map<str, str> = std.Map.new(),
+    pub cwd: Option<str> = Option.None,
+    pub allocated_port: Option<u16> = Option.None,
+    pub health_check: Option<bgrun.proto.ReadinessStrategy> = Option.None,
+    pub health_interval_secs: Option<u64> = Option.None,
+    pub health_threshold: Option<u32> = Option.None,
+}
+
+/// Creates a job in the Starting state with no timestamp.
+pub fn Job.new(move id: str, move cmd: Vec<str>, move name: Option<str>, move workspace: Option<str>) -> Job {
+    Job { id, cmd, name, workspace }
+}
+
+/// Creates a job in the Starting state, stamped with `started_at`.
+pub fn Job.new_at(
+    move id: str,
+    move cmd: Vec<str>,
+    move name: Option<str>,
+    move workspace: Option<str>,
+    move started_at: str,
+) -> Job {
+    Job { id, cmd, name, workspace, started_at }
+}
+
+/// Returns `job` with its start timestamp set.
+pub fn Job.with_started_at(move job: Job, move started_at: str) -> Job {
+    Job { started_at, ..job }
+}
+
+/// Returns `job` with its process id set.
+pub fn Job.with_pid(move job: Job, pid: u32) -> Job {
+    Job { pid: .Some(pid), ..job }
+}
+
+/// Returns `job` with its readiness strategy set.
+pub fn Job.with_readiness(move job: Job, move readiness: bgrun.proto.ReadinessStrategy) -> Job {
+    Job { readiness: .Some(readiness), ..job }
+}
+
+/// Returns `job` with its restart policy set.
+pub fn Job.with_restart(move job: Job, move restart: bgrun.proto.RestartPolicy) -> Job {
+    Job { restart: .Some(restart), ..job }
+}
+
+/// Returns `job` with one environment entry added.
+///
+/// The map is copied rather than mutated in place so the argument stays a
+/// plain borrow (`Map` is affine, not `Copy`).
+pub fn Job.with_env(move job: Job, move key: str, move value: str) -> Job {
+    let env: std.Map<str, str> = job.env.clone()
+    env.insert(key, value)
+    Job { env, ..job }
+}
+
+/// Whether the job may still be running (Starting, Running or Ready).
+pub fn Job.is_alive(job: Job) -> bool {
+    bgrun.proto.JobState.is_alive(job.state)
+}
+
+/// Whether the job is in a terminal state.
+pub fn Job.is_terminal(job: Job) -> bool {
+    is_terminal_state(job.state)
+}
+
+/// The lowercase state text.
+pub fn Job.state_text(job: Job) -> str {
+    bgrun.proto.JobState.text(job.state)
+}
+
+/// Moves the job to `next`, or fails `InvalidTransition` leaving it unchanged.
+pub fn Job.transition(mut job: Job, next: bgrun.proto.JobState) fails { JobError } {
+    if !can_transition(job.state, next) {
+        fail JobError.InvalidTransition { from: job.state, to: next }
+    }
+    job.state = next
+}
+
+/// Records readiness: moves an alive job to Ready and stamps `ready_at`.
+pub fn Job.mark_ready(mut job: Job, move ready_at: str) fails { JobError } {
+    if job.state != bgrun.proto.JobState.Ready {
+        job.transition(bgrun.proto.JobState.Ready)?
+    }
+    job.ready_at = .Some(ready_at)
+}
+
+/// Records a process exit: stamps `exit_code` and moves an alive job to
+/// Exited (zero) or Crashed (non-zero).
+///
+/// A job already Killed (or otherwise terminal) keeps its state: the exit
+/// status is still recorded, matching how the daemon handles a killed child.
+pub fn Job.apply_exit(mut job: Job, exit_code: i64) fails { JobError } {
+    job.exit_code = .Some(exit_code)
+    if !job.is_alive() {
+        return
+    }
+    if exit_code == 0 {
+        job.transition(bgrun.proto.JobState.Exited)?
+    } else {
+        job.transition(bgrun.proto.JobState.Crashed)?
+    }
+}
+
+/// Marks an alive job Killed; a terminal job is left as it is.
+pub fn Job.apply_kill(mut job: Job) fails { JobError } {
+    if job.is_alive() {
+        job.transition(bgrun.proto.JobState.Killed)?
+    }
+}
+
+/// Counts one restart attempt and returns to Starting for the next spawn.
+///
+/// Restarting from a terminal state is not a state-machine transition, so the
+/// state is assigned directly.
+pub fn Job.begin_restart(mut job: Job) {
+    job.restart_count = job.restart_count + 1
+    job.state = bgrun.proto.JobState.Starting
+    job.ready_at = .None
+    job.exit_code = .None
+    job.pid = .None
+}
+
+/// The durable record persisted as `meta.json`.
+pub fn Job.to_record(job: Job) -> bgrun.proto.JobRecord {
+    bgrun.proto.JobRecord {
+        id: job.id.clone(),
+        name: job.name.clone(),
+        workspace: job.workspace.clone(),
+        cmd: job.cmd.clone(),
+        pid: job.pid,
+        state: job.state,
+        started_at: job.started_at.clone(),
+        readiness: job.readiness.clone(),
+        restart: job.restart,
+        max_retries: job.max_retries,
+        log_max_size: job.log_max_size,
+        log_keep: job.log_keep,
+        memory_max: job.memory_max,
+        cpu_quota: job.cpu_quota,
+        pids_max: job.pids_max,
+        sandbox: job.sandbox,
+        pty: job.pty,
+        max_runtime_ms: job.max_runtime_ms,
+        env: job.env.clone(),
+        max_rss_mb: job.max_rss_mb,
+        cwd: job.cwd.clone(),
+        allocated_port: job.allocated_port,
+        health_check: job.health_check.clone(),
+        health_interval_secs: job.health_interval_secs,
+        health_threshold: job.health_threshold,
+    }
+}
+
+/// Rebuilds a job from its durable record.
+///
+/// Status-only fields (`ready_at`, `exit_code`, counters) start empty; follow
+/// with `Job.apply_status` to restore a persisted `JobStatus`.
+pub fn Job.from_record(move record: bgrun.proto.JobRecord) -> Job {
+    Job {
+        id: record.id,
+        name: record.name,
+        workspace: record.workspace,
+        cmd: record.cmd,
+        pid: record.pid,
+        state: record.state,
+        started_at: record.started_at,
+        readiness: record.readiness,
+        restart: record.restart,
+        max_retries: record.max_retries,
+        log_max_size: record.log_max_size,
+        log_keep: record.log_keep,
+        memory_max: record.memory_max,
+        cpu_quota: record.cpu_quota,
+        pids_max: record.pids_max,
+        sandbox: record.sandbox,
+        pty: record.pty,
+        max_runtime_ms: record.max_runtime_ms,
+        env: record.env,
+        max_rss_mb: record.max_rss_mb,
+        cwd: record.cwd,
+        allocated_port: record.allocated_port,
+        health_check: record.health_check,
+        health_interval_secs: record.health_interval_secs,
+        health_threshold: record.health_threshold,
+    }
+}
+
+/// The live status persisted as `status.json`.
+pub fn Job.to_status(job: Job) -> bgrun.proto.JobStatus {
+    bgrun.proto.JobStatus {
+        state: job.state,
+        exit_code: job.exit_code,
+        ready_at: job.ready_at.clone(),
+        restart_count: job.restart_count,
+        last_diff_cursor: job.last_diff_cursor,
+        last_diff_lines: job.last_diff_lines,
+        consecutive_failures: job.consecutive_failures,
+    }
+}
+
+/// Applies a persisted status to `job` (used when re-adopting from disk).
+pub fn Job.apply_status(mut job: Job, move status: bgrun.proto.JobStatus) {
+    job.state = status.state
+    job.exit_code = status.exit_code
+    job.ready_at = status.ready_at
+    job.restart_count = status.restart_count
+    job.last_diff_cursor = status.last_diff_cursor
+    job.last_diff_lines = status.last_diff_lines
+    job.consecutive_failures = status.consecutive_failures
+}
+
+/// Rebuilds a job from both persisted files.
+pub fn Job.from_record_and_status(move record: bgrun.proto.JobRecord, move status: bgrun.proto.JobStatus) -> Job {
+    let job: Job = Job.from_record(move record)
+    job.apply_status(move status)
+    job
+}

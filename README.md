@@ -7,7 +7,7 @@
 
 `bgrun` manages your background tasks so you can keep working without terminal lockups. Start servers, track their readiness, tail logs, and shut them down; all over an automatic background daemon using structured JSON payloads.
 
-bgrun is implemented in Blood under `blood/`. The Rust crates in `crates/` remain as the legacy reference implementation.
+bgrun is written in Blood.
 
 ## Install
 
@@ -85,18 +85,32 @@ Prefer a full-screen view over typing commands? Launch the TUI with `bgrun tui` 
 - [Command Reference](docs/commands.md)
 - [bgrun.toml](docs/bgrun-toml.md)
 - [Architecture](docs/architecture.md)
-- [Blood Implementation](https://github.com/bethropolis/bgrun/blob/main/blood/README.md)
+- [Development Guide](docs/development.md)
+- [Testing](docs/testing.md)
+- [Release Notes](docs/release-notes.md)
 - [OpenCode Skill](docs/bgrun/SKILL.md)
 
 ## Package layout
 
 | Package | Role |
 |---------|------|
-| `blood/proto` | Shared wire/model types and JSON codecs |
-| `blood/core` | Job state machine, config parser, paths |
-| `blood/daemon` | Spawns/monitors process trees, logs, readiness, limits |
-| `blood/cli` | User-facing CLI, daemon client, MCP server |
-| `blood/tui` | Full-screen interactive terminal UI |
+| `proto` | Shared wire/model types and JSON codecs |
+| `core` | Job state machine, config parser, paths |
+| `daemon` | Spawns/monitors process trees, logs, readiness, limits |
+| `cli` | User-facing CLI, daemon client, MCP server |
+| `tui` | Full-screen interactive terminal UI |
+| `static` | Checked-in man page, shell completions, and skill/docs assets |
+
+## Development
+
+Requires the Blood compiler 0.0.19+. From the repository root:
+
+```bash
+./build.sh          # fetch deps, check, test, build target/bgrun and target/bgrun-daemon
+blood lint
+```
+
+See the [Development Guide](docs/development.md) and [Testing](docs/testing.md).
 
 ## License
 

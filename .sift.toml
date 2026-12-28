@@ -33,23 +33,28 @@ ignore = [
   "!/AGENTS.md",
 ]
 prompt = """
-bgrun is a Linux-first Rust background-process runner for development and AI-agent
-workflows. The workspace has four crates: bgrun-proto defines the serde/schemars
-NDJSON contract; bgrun-core contains pure job, configuration, and store logic;
-bgrun-cli provides the clap entry point, Unix-socket client, autostart, and MCP
-adapter; bgrun-daemon owns the tokio server, process and PTY lifecycle, readiness
-and health checks, logging, persistence, orphan adoption, and Linux isolation.
+bgrun is a Linux-first Blood background-process runner for development and
+AI-agent workflows. The repository root is the Blood workspace with five
+packages: proto (bgrun.proto) defines the NDJSON contract; core (bgrun.core)
+contains pure job, configuration, paths, and store logic; cli (bgrun.cli)
+provides the command entry point, Unix-socket client, autostart, MCP server,
+schemas, and completions; daemon (bgrun.daemon) owns the event-loop server,
+process and PTY lifecycle, readiness and health checks, logging, persistence,
+orphan adoption, and Linux isolation; tui (bgrun.tui) provides the full-screen
+terminal UI.
 
-Trace a CLI or MCP request from its command arguments through bgrun_proto::Command,
-the daemon dispatcher, JobStore, and runner, then into persisted job state and log
-files. The OpenCode integration starts at plugins/opencode/index.ts and flows through
-lib/tools.ts, exec.ts, shaping.ts, and notify.ts before invoking the bgrun CLI.
-Preserve wire compatibility, session-notification exactly-once behavior, tracking
-ordering around kill/stop/restart, unflushed PTY output handling, and platform
-constraints. Inline Rust tests, crates/bgrun-core/tests, and plugins/opencode/tests
-are behavioral evidence. Use .github/workflows and .goreleaser.yaml for build and
-release behavior. Distinguish verified behavior from inference and call out missing
-evidence rather than assuming documentation matches current code.
+Trace a CLI or MCP request from its command arguments through the bgrun.proto
+Command types, the daemon dispatcher, state, and job lifecycle, then into
+persisted job state and log files. The OpenCode integration starts at
+plugins/opencode/index.ts and flows through lib/tools.ts, exec.ts, shaping.ts,
+and notify.ts before invoking the bgrun CLI. Preserve wire compatibility,
+session-notification exactly-once behavior, tracking ordering around
+kill/stop/restart, unflushed PTY output handling, and platform constraints.
+Unit tests live beside their Blood sources as *_tests.blood, and
+plugins/opencode/tests provides behavioral coverage for the plugin. Use
+.github/workflows and .goreleaser.yaml for build and release behavior.
+Distinguish verified behavior from inference and call out missing evidence
+rather than assuming documentation matches current code.
 """
 
 # Fast architectural orientation when full implementation detail is unnecessary.
@@ -59,10 +64,11 @@ output = "codebase.signatures.xml"
 budget = 100000
 compress_mode = "signatures"
 prompt = """
-Summarize bgrun's architecture from the included signatures: crate boundaries,
-CLI/MCP-to-daemon request flow, job lifecycle and persistence, PTY/log behavior,
-and the OpenCode plugin's tool and notification flow. Identify important public
-contracts and tests. Do not invent implementation details that signatures omit.
+Summarize bgrun's architecture from the included signatures: package
+boundaries, CLI/MCP-to-daemon request flow, job lifecycle and persistence,
+PTY/log behavior, and the OpenCode plugin's tool and notification flow.
+Identify important public contracts and tests. Do not invent implementation
+details that signatures omit.
 """
 
 # Only README.md and AGENTS.md (when present) survive the root Markdown allowlist.

@@ -43,6 +43,9 @@ jobs:
           cp docs/architecture.md docs/book-src/architecture.md
           cp docs/architecture.svg docs/book-src/architecture.svg
           cp docs/preview.png docs/book-src/preview.png
+          cp docs/development.md docs/book-src/development.md
+          cp docs/testing.md docs/book-src/testing.md
+          cp docs/release-notes.md docs/book-src/release-notes.md
           cp docs/bgrun-toml.md docs/book-src/bgrun-toml.md
           cp docs/commands.md docs/book-src/commands.md
           cat << 'EOF' > docs/book-src/SUMMARY.md
@@ -50,8 +53,11 @@ jobs:
 
           - [Introduction](index.md)
           - [Architecture](architecture.md)
+          - [Development Guide](development.md)
+          - [Testing](testing.md)
           - [bgrun.toml Reference](bgrun-toml.md)
           - [Command Reference](commands.md)
+          - [Release Notes](release-notes.md)
           EOF
 
       - name: Setup Pages
