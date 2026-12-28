@@ -58,7 +58,8 @@ case "$target" in
         gcc_dir=${BLOOD_AARCH64_GCC:-}
         if [ -z "$gcc_dir" ]; then
             for d in "$sysroot/usr/lib/gcc/aarch64-linux-gnu"/* \
-                /usr/lib/gcc-cross/aarch64-linux-gnu/*; do
+                /usr/lib/gcc-cross/aarch64-linux-gnu/* \
+                /usr/lib/gcc/aarch64-linux-gnu/*; do
                 if [ -d "$d" ] && [ -e "$d/crtbegin.o" ]; then
                     gcc_dir=$d
                 fi
@@ -70,16 +71,28 @@ case "$target" in
         fi
         cleanup_dir=$(mktemp -d)
         trap 'rm -rf "$cleanup_dir"' EXIT HUP INT TERM
-        shim="$cleanup_dir/blood-cc"
+        # Stage the cross glibc headers under the compiler wrapper's prefix. Blood
+        # trusts <cc-prefix>/include for external allow_ffi packages, while the
+        # cross sysroot's own /usr/aarch64-linux-gnu/include is not a trusted root.
+        cross_root="$cleanup_dir/cross"
+        cross_inc="$cross_root/include"
+        mkdir -p "$cross_root/bin" "$cross_inc"
+        cp -RL "$sysroot/include/." "$cross_inc/"
+        shim="$cross_root/bin/clang"
         cat > "$shim" <<EOF
 #!/bin/sh
+clang='$clang'
+gcc_dir='$gcc_dir'
+sysroot='$sysroot'
+inc='$cross_inc'
 for a in "\$@"; do
     case "\$a" in
-        -E|--version|-dumpmachine) exec $clang "\$@" ;;
-        -c|-S) exec $clang -B$gcc_dir -L$gcc_dir -L$sysroot/lib "\$@" ;;
+        --version|-dumpmachine) exec "\$clang" "\$@" ;;
+        -E) exec "\$clang" --sysroot "\$sysroot" -isystem "\$inc" "\$@" ;;
+        -c|-S) exec "\$clang" --sysroot "\$sysroot" -isystem "\$inc" -B"\$gcc_dir" -L"\$gcc_dir" -L"\$sysroot/lib" "\$@" ;;
     esac
 done
-exec $clang -B$gcc_dir -L$gcc_dir -L$sysroot/lib -fuse-ld=lld "\$@" -fuse-ld=lld -Wl,-z,nopack-relative-relocs
+exec "\$clang" --sysroot "\$sysroot" -B"\$gcc_dir" -L"\$gcc_dir" -L"\$sysroot/lib" -fuse-ld=lld "\$@" -fuse-ld=lld -Wl,-z,nopack-relative-relocs
 EOF
         chmod 0755 "$shim"
         extra_env="BLOOD_CC=$shim"

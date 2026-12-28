@@ -1,4 +1,4 @@
-## 0.9.0 - 2026-12-27
+## 0.9.0 - 2026-12-28
 
 bgrun 0.9.0 replaces the Rust implementation with the Blood implementation in
 `blood/`. The CLI, MCP tools, `bgrun.toml`, JSON output, and state directory
