@@ -1,3 +1,20 @@
+## 0.9.1 - 2027-01-01
+
+Runtime behavior and contracts from 0.9.0 carry over.
+
+### Breaking
+
+- Building from source requires Blood 0.0.30+. The workspace pins it in
+  `workspace.blood`, and `package.lock` points at the v0.0.30 package tag.
+  Prebuilt installs are unchanged.
+
+### Changed
+
+- The source tree is Blood-only: the Rust crates and toolchain files were
+  removed and the Blood workspace moved to the repository root. The 0.9.0 and
+  earlier Rust sources remain available in git history and tags.
+- Release packaging, CI, and `./install.sh` build from the root Blood workspace.
+
 ## 0.9.0 - 2026-12-28
 
 bgrun 0.9.0 is the first release implemented entirely in Blood. The CLI, MCP

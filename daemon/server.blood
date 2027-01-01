@@ -33,7 +33,7 @@ pub fn conn_read_line(
     mut conn: Conn,
     max: u64,
     shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
-) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     loop {
         let total: u64 = conn.buf.len()
         let nl: u64 = std.bytes.find_byte(conn.buf.view_of(), 0, total, '\n')
@@ -90,7 +90,7 @@ pub fn conn_read_into(
     mut into: std.bytes.Bytes,
     max: u64,
     shared: std.sync.Shared<std.sync.Mutex<DaemonState>>,
-) -> u64 needs { std.sys.Net } {
+) -> u64 needs { std.sys.Net, std.os.Libc } {
     let moved: u64 = 0
     if conn.buf.len() > 0 {
         moved = conn.buf.len()
@@ -126,7 +126,7 @@ pub fn conn_read_into(
 }
 
 /// Writes `text` followed by a newline in one send loop.
-pub fn conn_write_line(conn: Conn, text: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+pub fn conn_write_line(conn: Conn, text: str) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 1)
     data.push_str(text)
     data.push_byte('\n')
@@ -134,14 +134,14 @@ pub fn conn_write_line(conn: Conn, text: str) -> bool needs { std.sys.Net, std.s
 }
 
 /// Writes `text` to the connection, retrying would-block for up to ~10s.
-pub fn conn_write(conn: Conn, text: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+pub fn conn_write(conn: Conn, text: str) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
     data.push_str(text)
     conn_write_bytes(conn, move data)
 }
 
 /// Writes all of `data` to the connection.
-pub fn conn_write_bytes(conn: Conn, move data: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } {
+pub fn conn_write_bytes(conn: Conn, move data: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let sent: u64 = 0
     let stalls: u64 = 0
     while sent < data.len() {

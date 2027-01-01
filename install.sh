@@ -29,7 +29,7 @@ usage() {
   cat <<'USAGE'
 Usage: ./install.sh [--install-skill] [--print-skill]
 
-Builds and installs bgrun. Requires the Blood compiler (0.0.19+), found via
+Builds and installs bgrun. Requires the Blood compiler (0.0.30+), found via
 $BLOOD, PATH, or ~/.blood/bin/blood.
 
   --install-skill  Copy docs/bgrun skill to ~/.config/opencode/skills/<skill name>/
@@ -109,8 +109,8 @@ blood_bin="$(find_blood || true)"
 if [[ -z "$blood_bin" || ! -x "$blood_bin" ]]; then
   echo "Blood compiler not found (set BLOOD, or put it on PATH / at ~/.blood/bin/blood)."
   echo "Install it from https://github.com/anomalyco/blood:"
-  echo "  curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.19/tools/install/install.sh -o /tmp/blood-install.sh"
-  echo "  sh /tmp/blood-install.sh --version 0.0.19"
+  echo "  curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.30/tools/install/install.sh -o /tmp/blood-install.sh"
+  echo "  sh /tmp/blood-install.sh --version 0.0.30"
   echo "  export PATH=\"\$HOME/.blood/bin:\$PATH\""
   exit 1
 fi

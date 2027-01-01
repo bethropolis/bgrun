@@ -84,7 +84,7 @@ pub fn initialize_result(params: std.json.Value) -> std.json.Value {
     capabilities.push("tools", tools.finish())
     let server_info: std.json.ObjectBuilder = std.json.object()
     server_info.push("name", std.json.Value.Str { value: "bgrun" })
-    server_info.push("version", std.json.Value.Str { value: "0.9.0" })
+    server_info.push("version", std.json.Value.Str { value: "0.9.1" })
     let result: std.json.ObjectBuilder = std.json.object()
     result.push("protocolVersion", std.json.Value.Str { value: chosen })
     result.push("capabilities", capabilities.finish())
@@ -94,7 +94,7 @@ pub fn initialize_result(params: std.json.Value) -> std.json.Value {
 }
 
 /// Handles one JSON-RPC frame, returning the response frame (if any).
-pub fn handle_frame(frame: str) -> Option<str> needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+pub fn handle_frame(frame: str) -> Option<str> needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.os.Libc } {
     let request: std.json.Value = try {
         std.json.Value.parse(frame)?
     } catch {
@@ -172,7 +172,7 @@ pub fn handle_frame(frame: str) -> Option<str> needs { std.sys.Env, std.sys.Unix
 
 /// Handles `tools/call`: argument errors are -32602, daemon failures are
 /// tool results with `isError: true`.
-pub fn call_tool(id: std.json.Value, move params: std.json.Value) -> str needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+pub fn call_tool(id: std.json.Value, move params: std.json.Value) -> str needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.os.Libc } {
     let (name_member, arguments_member) = bgrun.cli.take_object_members(move params, "name", "arguments")
     let name: str = match name_member {
         .Some(value) => match value {
@@ -246,7 +246,7 @@ pub fn read_stdin_line(mut buffer: std.bytes.Bytes) -> Option<str> needs { std.s
 }
 
 /// Runs the stateless stdio MCP server until stdin closes.
-pub fn mcp_cmd() -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+pub fn mcp_cmd() -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
     let buffer: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {
         let line: Option<str> = bgrun.cli.read_stdin_line(mut buffer)?

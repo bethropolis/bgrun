@@ -75,13 +75,13 @@ test "terminal theme adapts muted text to a light background" {
 }
 
 test "light ground also selects the light tui base theme" {
-    let depth: terminal.ColorDepth = terminal.ColorDepth.Truecolor
+    let depth: std.sys.ColorDepth = std.sys.ColorDepth.Truecolor
     let light: tui.Theme = Theme.to_tui_for(.Terminal, depth, true)
     let dark: tui.Theme = Theme.to_tui_for(.Terminal, depth, false)
     assert light.mode is ui.tokens.Theme.Light
     assert dark.mode is ui.tokens.Theme.Dark
-    assert light.base == tui.Color.default()
-    assert dark.base == tui.Color.default()
+    assert light.base == ui.tokens.PackedColor.default()
+    assert dark.base == ui.tokens.PackedColor.default()
     let opaque_light: tui.Theme = Theme.to_tui_for(.Dark, depth, true)
     assert opaque_light.mode is ui.tokens.Theme.Dark
 }
@@ -126,11 +126,11 @@ test "light themes are flagged for the tui base" {
 }
 
 test "to_tui carries bgrun's roles" {
-    let depth: terminal.ColorDepth = terminal.ColorDepth.Truecolor
+    let depth: std.sys.ColorDepth = std.sys.ColorDepth.Truecolor
     let theme: tui.Theme = Theme.to_tui(.Dark, depth)
     assert theme.depth is .Truecolor
-    assert theme.base == tui.Color.hex(0x0C0D10)
-    assert theme.overlay == tui.Color.hex(0x13161D)
-    assert theme.accent.foreground == tui.Color.hex(0x5FD7FF)
-    assert theme.border_focus == tui.Color.hex(0x5FD7FF)
+    assert theme.base == ui.tokens.PackedColor.hex(0x0C0D10)
+    assert theme.overlay == ui.tokens.PackedColor.hex(0x13161D)
+    assert theme.accent.foreground == ui.tokens.PackedColor.hex(0x5FD7FF)
+    assert theme.border_focus == ui.tokens.PackedColor.hex(0x5FD7FF)
 }

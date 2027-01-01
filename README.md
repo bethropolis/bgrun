@@ -21,9 +21,9 @@ yay -S bgrun-bin
 # Homebrew (Linux)
 brew tap bethropolis/tap && brew install --cask bethropolis/tap/bgrun
 
-# From source (requires the Blood compiler 0.0.19+)
-curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.19/tools/install/install.sh -o /tmp/blood-install.sh
-sh /tmp/blood-install.sh --version 0.0.19
+# From source (requires the Blood compiler 0.0.30+)
+curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.30/tools/install/install.sh -o /tmp/blood-install.sh
+sh /tmp/blood-install.sh --version 0.0.30
 export PATH="$HOME/.blood/bin:$PATH"
 ./install.sh
 ```
@@ -103,7 +103,7 @@ Prefer a full-screen view over typing commands? Launch the TUI with `bgrun tui` 
 
 ## Development
 
-Requires the Blood compiler 0.0.19+. From the repository root:
+Requires the Blood compiler 0.0.30+. From the repository root:
 
 ```bash
 ./build.sh          # fetch deps, check, test, build target/bgrun and target/bgrun-daemon

@@ -30,7 +30,7 @@ pub fn close_poll_quiet(mut poller: std.sys.Poller) -> bool needs { std.sys.Poll
 
 /// Reads one newline-terminated ack line one byte at a time so replay bytes
 /// queued after it stay in the socket for the attach pump.
-pub fn read_ack_line(mut client: DaemonClient) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+pub fn read_ack_line(mut client: DaemonClient) -> str needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
     let line: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {
         match bgrun.cli.recv_one(client)? {
@@ -47,7 +47,7 @@ pub fn read_ack_line(mut client: DaemonClient) -> str needs { std.sys.Net } fail
 
 /// Pumps stdin to the socket and socket output to stdout until the job
 /// disconnects, stdin ends, or Ctrl+P Ctrl+Q is pressed.
-pub fn attach_pump(mut client: DaemonClient, in_fd: std.os.Fd) needs { std.sys.Stdio, std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+pub fn attach_pump(mut client: DaemonClient, in_fd: std.os.Fd) needs { std.sys.Stdio, std.sys.Poll, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
     let poller: std.sys.Poller = std.sys.Poll.open()?
     defer { let _ = bgrun.cli.close_poll_quiet(mut poller) }
 
@@ -115,7 +115,7 @@ pub fn attach_pump(mut client: DaemonClient, in_fd: std.os.Fd) needs { std.sys.S
 
 /// `bgrun attach <ID>`: request a replaying attach, then put the terminal in
 /// raw mode and pump bytes both ways.
-pub fn attach_cmd(id: str) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { bgrun.cli.CliError, std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+pub fn attach_cmd(id: str) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.os.Libc } fails { bgrun.cli.CliError, std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let socket: str = bgrun.cli.socket_path()
     bgrun.cli.ensure_daemon_running(socket)?
     let client: DaemonClient = bgrun.cli.connect(socket)?

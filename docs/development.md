@@ -100,7 +100,7 @@ daemon and all jobs running.
 
 ## Build and test
 
-Blood 0.0.19 is expected at `~/.blood/bin/blood`; dependencies are Blood
+Blood 0.0.30 is expected at `~/.blood/bin/blood`; dependencies are Blood
 packages pinned by `package.lock`. `build.sh` fetches them with
 `blood pkg fetch` before checking and testing.
 

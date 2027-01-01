@@ -87,9 +87,9 @@ pub fn Theme.on_popup(t: Theme, fg: terminal.Color) -> terminal.Style {
 
 // ── tui.Theme adaptation ─────────────────────────────────────────────────────
 
-/// One terminal color as a `tui.Color` (same packed wire lane).
-pub fn to_tui_color(c: terminal.Color) -> tui.Color {
-    tui.Color.from_raw(terminal.pack_color(c))
+/// One terminal color as a `ui.tokens.PackedColor` (same packed wire lane).
+pub fn to_tui_color(c: terminal.Color) -> ui.tokens.PackedColor {
+    ui.tokens.PackedColor.from_raw(terminal.pack_color(c))
 }
 
 /// One terminal color as a `tui.InkPen` with no attributes.
@@ -107,13 +107,13 @@ pub fn to_tui_ink_bold(c: terminal.Color) -> tui.InkPen {
 
 /// bgrun's theme as a `tui.Theme` for `Runtime.set_theme`, keeping the
 /// runtime's resolved base and overriding every role bgrun owns.
-pub fn Theme.to_tui(kind: ThemeKind, depth: terminal.ColorDepth) -> tui.Theme {
+pub fn Theme.to_tui(kind: ThemeKind, depth: std.sys.ColorDepth) -> tui.Theme {
     Theme.to_tui_for(kind, depth, false)
 }
 
 /// `Theme.to_tui`, taking the detected terminal ground into account for the
 /// dynamic theme.
-pub fn Theme.to_tui_for(kind: ThemeKind, depth: terminal.ColorDepth, light: bool) -> tui.Theme {
+pub fn Theme.to_tui_for(kind: ThemeKind, depth: std.sys.ColorDepth, light: bool) -> tui.Theme {
     let use_light: bool = ThemeKind.is_light(kind) || (kind is .Terminal && light)
     let base: tui.Theme = if use_light {
         tui.Theme.light(depth)

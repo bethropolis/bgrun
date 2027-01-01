@@ -5,7 +5,7 @@ namespace bgrun.cli
 // ---------------------------------------------------------------------------
 
 /// `bgrun tail`, including `--follow` streaming.
-pub fn tail_cmd(id: str, lines: u64, digest: bool, level: Option<str>, stream: Option<str>, strip_ansi: bool, follow: bool, filter_regex: Option<str>, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+pub fn tail_cmd(id: str, lines: u64, digest: bool, level: Option<str>, stream: Option<str>, strip_ansi: bool, follow: bool, filter_regex: Option<str>, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, std.os.Libc } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
     let socket: str = bgrun.cli.socket_path()
     bgrun.cli.ensure_daemon_running(socket)?
     let client: DaemonClient = bgrun.cli.connect(socket)?
@@ -47,7 +47,7 @@ pub fn tail_cmd(id: str, lines: u64, digest: bool, level: Option<str>, stream: O
 }
 
 /// Streams live log lines after the initial tail.
-pub fn tail_follow(socket: str, id: str, level: Option<str>, filter_regex: Option<str>, json: bool) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+pub fn tail_follow(socket: str, id: str, level: Option<str>, filter_regex: Option<str>, json: bool) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
     let client: DaemonClient = bgrun.cli.connect(socket)?
     let command: bgrun.proto.Command = bgrun.proto.Command.StreamLogs {
         id: id.clone(),
@@ -94,7 +94,7 @@ pub fn tail_follow(socket: str, id: str, level: Option<str>, filter_regex: Optio
 }
 
 /// `bgrun diff`.
-pub fn diff_cmd(id: str, lines: Option<u64>, stream: Option<str>, strip_ansi: bool, filter_regex: Option<str>, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+pub fn diff_cmd(id: str, lines: Option<u64>, stream: Option<str>, strip_ansi: bool, filter_regex: Option<str>, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, std.os.Libc } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
     let command: bgrun.proto.Command = bgrun.proto.Command.Diff {
         id: id.clone(),
         lines,
@@ -121,7 +121,7 @@ pub fn diff_cmd(id: str, lines: Option<u64>, stream: Option<str>, strip_ansi: bo
 }
 
 /// `bgrun export`.
-pub fn export_cmd(id: str, file: Option<str>, lines: Option<u64>, level: Option<str>, stream: Option<str>, strip_ansi: bool, filter_regex: Option<str>, since: Option<str>, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+pub fn export_cmd(id: str, file: Option<str>, lines: Option<u64>, level: Option<str>, stream: Option<str>, strip_ansi: bool, filter_regex: Option<str>, since: Option<str>, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, std.os.Libc } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
     let since_ms: Option<u64> = match since {
         .Some(text) => .Some(bgrun.cli.parse_duration_arg(text)?),
         .None => Option.None,
@@ -154,7 +154,7 @@ pub fn export_cmd(id: str, file: Option<str>, lines: Option<u64>, level: Option<
 }
 
 /// `bgrun screen`.
-pub fn screen_cmd(id: str, lines: u64, strip_ansi: bool, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+pub fn screen_cmd(id: str, lines: u64, strip_ansi: bool, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, std.os.Libc } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
     let data: std.json.Value = bgrun.cli.rpc_once(bgrun.proto.Command.Screen { id: id.clone(), lines, strip_ansi })?
     if json {
         bgrun.cli.out_line(data.encode())?
@@ -177,7 +177,7 @@ pub fn screen_cmd(id: str, lines: u64, strip_ansi: bool, json: bool) -> () needs
 }
 
 /// `bgrun expect`.
-pub fn expect_cmd(id: str, pattern: str, regex: bool, timeout: str, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+pub fn expect_cmd(id: str, pattern: str, regex: bool, timeout: str, json: bool) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, std.os.Libc } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
     let timeout_ms: u64 = bgrun.cli.parse_duration_arg(timeout)?
     if !json {
         std.sys.Stdio.eprintln("Waiting for pattern in job ${id} (timeout: ${timeout})...")

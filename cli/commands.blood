@@ -22,14 +22,14 @@ pub fn connect_daemon() -> DaemonClient needs { std.sys.Env, std.sys.Unix, std.s
 }
 
 /// Sends one command over an auto-started daemon connection and closes it.
-pub fn rpc_once(command: bgrun.proto.Command) -> std.json.Value needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+pub fn rpc_once(command: bgrun.proto.Command) -> std.json.Value needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.os.Libc } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
     let client: DaemonClient = bgrun.cli.connect_daemon()?
     defer { bgrun.cli.shutdown(mut client) }
     bgrun.cli.rpc(mut client, command)?
 }
 
 /// Sends one command over an auto-started daemon connection and decodes `T`.
-pub fn rpc_typed_once<T: std.Json>(command: bgrun.proto.Command) -> T needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+pub fn rpc_typed_once<T: std.Json>(command: bgrun.proto.Command) -> T needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.os.Libc } fails { bgrun.cli.CliError, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
     let client: DaemonClient = bgrun.cli.connect_daemon()?
     defer { bgrun.cli.shutdown(mut client) }
     bgrun.cli.rpc_typed<T>(mut client, command)?

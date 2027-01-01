@@ -158,7 +158,7 @@ pub fn similar_job_names(query: str, jobs: std.json.Value) -> Vec<str> {
 // ---------------------------------------------------------------------------
 
 /// Runs one tool against the daemon, shaping the result for token efficiency.
-pub fn execute_tool(name: str, command: bgrun.proto.Command, arguments: std.json.Value) -> ToolOutcome needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+pub fn execute_tool(name: str, command: bgrun.proto.Command, arguments: std.json.Value) -> ToolOutcome needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.os.Libc } {
     let client: DaemonClient = try {
         bgrun.cli.connect_daemon()?
     } catch {
@@ -172,7 +172,7 @@ pub fn execute_tool(name: str, command: bgrun.proto.Command, arguments: std.json
 
 /// The body of `execute_tool` once a client exists. Early returns are fine:
 /// the caller always closes the client afterwards.
-pub fn execute_with_client(mut client: DaemonClient, name: str, command: bgrun.proto.Command, arguments: std.json.Value) -> ToolOutcome needs { std.sys.Net, std.sys.Random } {
+pub fn execute_with_client(mut client: DaemonClient, name: str, command: bgrun.proto.Command, arguments: std.json.Value) -> ToolOutcome needs { std.sys.Net, std.sys.Random, std.os.Libc } {
     let query_id: Option<str> = bgrun.cli.command_job_id(command)
     let data: std.json.Value = try {
         bgrun.cli.rpc(mut client, command)?
@@ -220,7 +220,7 @@ pub fn execute_with_client(mut client: DaemonClient, name: str, command: bgrun.p
 }
 
 /// Adds near-match suggestions to a "job not found" message.
-pub fn suggest_similar_jobs(mut client: DaemonClient, message: str, query_id: Option<str>) -> str needs { std.sys.Net, std.sys.Random } {
+pub fn suggest_similar_jobs(mut client: DaemonClient, message: str, query_id: Option<str>) -> str needs { std.sys.Net, std.sys.Random, std.os.Libc } {
     let query: str = match query_id {
         .Some(value) => value,
         .None => return message.clone(),

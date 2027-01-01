@@ -1,6 +1,6 @@
 Package {
     name: "bgrun.cli"
-    version: "0.9.0"
+    version: "0.9.1"
     entry: "bgrun.cli.main"
     deps: [
         Dep { name: "bgrun.proto" }
